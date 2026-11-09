@@ -11,7 +11,14 @@ use crate::node::{ExecutionContext, Node, NodeWriter, PresentNode};
 use crate::resource::{PassBufferId, PassImageId};
 use compile::{GraphError, NodeDeclaration};
 use execute::{CompiledGraph, RuntimeInfo};
-use sgpu::{AcquiredImage, Buffer, BufferDescription, Counter, Image, ImageDescription, QueueType};
+use sgpu::{AcquiredImage, Buffer, BufferDescription, Counter, Image, ImageDescription, PipelineStage, QueueType};
+
+/// A counter wait that comes from outside the graph.
+#[derive(Clone, Copy)]
+pub struct ExternalWait {
+    pub counter: Counter,
+    pub stage: PipelineStage,
+}
 
 /// A graph consisting of Node
 /// Each Node points to some work on the GPU
@@ -179,11 +186,8 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
         Ok(())
     }
 
-    /// Execute this taskgraph, requires self.compile first
-    pub fn execute(&mut self, data: &D) -> Counter { self.compiled.as_mut().expect("TaskGraph is not compiled").run(&mut self.pool, self.node_timing_enabled, &mut self.node_timing, None, data) }
-
-    /// Execute this taskgraph on the swapchain's frame timeline
-    pub fn execute_with_swapchain(&mut self, data: &D, acquired: &AcquiredImage) -> Counter { self.compiled.as_mut().expect("TaskGraph is not compiled").run(&mut self.pool, self.node_timing_enabled, &mut self.node_timing, Some(acquired), data) }
+    /// Execute the task graph with given data, iamge and waits
+    pub fn execute(&mut self, data: &D, acquired: Option<&AcquiredImage>, external_waits: &[ExternalWait]) -> Counter { self.compiled.as_mut().expect("Task graph is not compiled").run(&mut self.pool, self.node_timing_enabled, &mut self.node_timing, acquired, external_waits, data) }
 
     /// Enable or disable automatic per-node GPU timing.
     pub fn set_node_timing(&mut self, enabled: bool) {

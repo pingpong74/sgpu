@@ -228,7 +228,9 @@ impl ImageCreateFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Rgba8Unorm,
+    Rgba8Srgb,
     Bgra8Unorm,
+    Bgra8Srgb,
     Rgb565Unorm,
     R32Uint,
     Rgba8Uint,
@@ -249,7 +251,9 @@ impl Format {
     pub(crate) const fn to_vk(self) -> vk::Format {
         match self {
             Self::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+            Self::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
             Self::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
+            Self::Bgra8Srgb => vk::Format::B8G8R8A8_SRGB,
             Self::Rgb565Unorm => vk::Format::R5G6B5_UNORM_PACK16,
             Self::R32Uint => vk::Format::R32_UINT,
             Self::Rgba8Uint => vk::Format::R8G8B8A8_UINT,
@@ -266,6 +270,32 @@ impl Format {
             Self::BC7Unorm => vk::Format::BC7_UNORM_BLOCK,
         }
     }
+
+    pub(crate) const fn from_vk(format: vk::Format) -> Option<Self> {
+        match format {
+            vk::Format::R8G8B8A8_UNORM => Some(Self::Rgba8Unorm),
+            vk::Format::R8G8B8A8_SRGB => Some(Self::Rgba8Srgb),
+            vk::Format::B8G8R8A8_UNORM => Some(Self::Bgra8Unorm),
+            vk::Format::B8G8R8A8_SRGB => Some(Self::Bgra8Srgb),
+            vk::Format::R5G6B5_UNORM_PACK16 => Some(Self::Rgb565Unorm),
+            vk::Format::R32_UINT => Some(Self::R32Uint),
+            vk::Format::R8G8B8A8_UINT => Some(Self::Rgba8Uint),
+            vk::Format::R32G32B32A32_SINT => Some(Self::Rgba32Sint),
+            vk::Format::R16G16B16A16_SFLOAT => Some(Self::Rgba16Float),
+            vk::Format::R32G32_SFLOAT => Some(Self::Rg32Float),
+            vk::Format::R32G32B32_SFLOAT => Some(Self::Rgb32Float),
+            vk::Format::R32G32B32A32_SFLOAT => Some(Self::Rgba32Float),
+            vk::Format::R32_SFLOAT => Some(Self::R32Float),
+            vk::Format::D32_SFLOAT => Some(Self::D32Float),
+            vk::Format::D24_UNORM_S8_UINT => Some(Self::D24UnormS8Uint),
+            vk::Format::D16_UNORM => Some(Self::D16Unorm),
+            vk::Format::BC1_RGBA_UNORM_BLOCK => Some(Self::BC1RgbaUnorm),
+            vk::Format::BC7_UNORM_BLOCK => Some(Self::BC7Unorm),
+            _ => None,
+        }
+    }
+
+    pub const fn is_srgb(self) -> bool { matches!(self, Self::Rgba8Srgb | Self::Bgra8Srgb) }
 }
 
 #[repr(u32)]

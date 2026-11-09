@@ -311,7 +311,7 @@ impl Application for App {
 
         self.graph.set_image(self.res.swapchain, acquired.image());
 
-        let counter = self.graph.execute_with_swapchain(
+        let counter = self.graph.execute(
             &Frame {
                 extent: Extent2D {
                     width: size.width,
@@ -319,7 +319,8 @@ impl Application for App {
                 },
                 mvp: mvp.to_cols_array(),
             },
-            &acquired,
+            Some(&acquired),
+            &[],
         );
 
         self.swapchain.present(&acquired, counter);

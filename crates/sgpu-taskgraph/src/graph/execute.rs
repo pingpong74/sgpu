@@ -1,6 +1,7 @@
 use sgpu::{AcquiredImage, Counter, GlobalBarrier, ImageBarrier, ImageLayout, PipelineStage, QueryPool};
 use smallvec::SmallVec;
 
+use super::ExternalWait;
 use super::ResourcePool;
 use super::compile::sync::{ExecutionBatch, SubmitId, SubmitPlan};
 use super::timing::NodeTimingState;
@@ -38,6 +39,7 @@ struct FrameCtx<'a, D> {
     frame_fresh: bool,
     previous_frame_counters: [Option<Counter>; 3],
     timing: Option<&'a QueryPool>,
+    external_wait: &'a [ExternalWait],
 }
 
 /// How far execution has progressed across the frames in flight.
@@ -67,7 +69,7 @@ pub(crate) struct CompiledGraph<'g, R, D> {
 }
 
 impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
-    pub(crate) fn run(&mut self, pool: &mut ResourcePool, timing_enabled: bool, timing_state: &mut Option<NodeTimingState>, acquired: Option<&AcquiredImage>, data: &D) -> Counter {
+    pub(crate) fn run(&mut self, pool: &mut ResourcePool, timing_enabled: bool, timing_state: &mut Option<NodeTimingState>, acquired: Option<&AcquiredImage>, external_wait: &[ExternalWait], data: &D) -> Counter {
         let slot_count = self.runtime.per_frame_counters.len();
 
         if let Some(acquired) = acquired {
@@ -97,6 +99,7 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
                 frame_fresh: slot_fresh,
                 previous_frame_counters: ring,
                 timing,
+                external_wait,
             };
 
             self.drain(&ctx, &mut frame);
@@ -181,6 +184,11 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
                 }
                 for &(counter, stage) in &waits {
                     cmd.wait_for(counter, stage);
+                }
+                if id.index == 0 && !ctx.external_wait.is_empty() {
+                    for wait in ctx.external_wait {
+                        cmd.wait_for(wait.counter, wait.stage);
+                    }
                 }
             }
 

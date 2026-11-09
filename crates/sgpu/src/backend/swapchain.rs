@@ -3,7 +3,7 @@ use gpu_allocator::vulkan::Allocation;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 use crate::{
-    Counter, Image, ImageUsage, ImageView, ImageViewDescription,
+    Counter, Format, Image, ImageUsage, ImageView, ImageViewDescription,
     backend::{
         context::Context,
         instance::Instance,
@@ -105,6 +105,7 @@ pub(crate) struct InnerSwapchain {
     fences: Vec<vk::Fence>,
 
     pub(crate) actual_image_count: usize,
+    pub(crate) actual_format: Format,
     frame_timeline: usize,
 
     pub(crate) extent: vk::Extent2D,
@@ -124,12 +125,23 @@ impl InnerSwapchain {
             }
         };
 
+        let requested_format = swapchain_description.format.to_vk();
+
         let surface_format = {
-            support.formats.iter().cloned().find(|f| f.format == swapchain_description.format.to_vk() && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR).unwrap_or_else(|| {
-                println!("Using default format for swapchain: {:?}", support.formats[0]);
-                support.formats[0]
-            })
+            support.formats.iter().copied().find(|f| f.format == requested_format && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR).or_else(|| support.formats.iter().copied().find(|f| f.format != vk::Format::UNDEFINED && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)).unwrap_or_else(
+                || {
+                    // if there is a single Format::UNDEFINED, we can use any format
+                    let fallback = support.formats.iter().copied().find(|f| f.format != vk::Format::UNDEFINED).unwrap_or(vk::SurfaceFormatKHR {
+                        format: requested_format,
+                        color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+                    });
+                    println!("Requested swapchain format {:?} is not supported; using {:?}", swapchain_description.format, fallback);
+                    fallback
+                },
+            )
         };
+
+        let actual_format = Format::from_vk(surface_format.format).unwrap_or_else(|| panic!("swapchain selected Vulkan format {:?}, which sgpu::Format does not model yet", surface_format.format));
 
         let extent = {
             if support.capabilities.current_extent.width != u32::MAX {
@@ -179,7 +191,7 @@ impl InnerSwapchain {
             .iter()
             .map(|img| InnerImage {
                 image: *img,
-                format: swapchain_description.format.to_vk(),
+                format: surface_format.format,
                 allocation: AllocationSource::Dedicated(Allocation::default()),
                 usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_DST,
             })
@@ -222,6 +234,7 @@ impl InnerSwapchain {
             present_semaphores,
             fences,
             actual_image_count,
+            actual_format,
             frame_timeline: 0,
             extent,
         }

@@ -294,10 +294,6 @@ impl CommandBuffer {
     pub fn wait_for(&mut self, counter: Counter, stage: PipelineStage) {
         let (queue, value) = counter.decode();
 
-        if queue == self.queue {
-            return;
-        }
-
         let ctx = self.ctx;
         let semaphore = ctx.queues.get_queue(queue).semaphore;
 

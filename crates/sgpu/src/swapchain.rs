@@ -56,6 +56,8 @@ impl Swapchain {
 
     pub fn extent(&self) -> (u32, u32) { (self.inner.extent.width, self.inner.extent.height) }
 
+    pub fn format(&self) -> Format { self.inner.actual_format }
+
     pub fn acquire_image(&mut self) -> AcquiredImage { self.inner.acquire_image() }
 
     pub fn frame_count(&self) -> usize { self.inner.actual_image_count }

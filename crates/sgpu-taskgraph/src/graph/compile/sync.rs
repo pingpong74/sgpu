@@ -114,9 +114,7 @@ fn access_types(accesses: &[GroupAccess], range: Option<ImageSubresources>) -> V
     types
 }
 
-/// As `push_wait`, but a slot wait's source is a whole queue's previous-frame
-/// counter, so at most one per queue.
-fn push_slot(slots: &mut Vec<SlotWait>, queue: QueueType, stage: PipelineStage) {
+fn push_slot_wait(slots: &mut Vec<SlotWait>, queue: QueueType, stage: PipelineStage) {
     match slots.iter_mut().find(|slot| slot.queue == queue) {
         Some(existing) => existing.stage |= stage,
         None => slots.push(SlotWait {
@@ -126,9 +124,6 @@ fn push_slot(slots: &mut Vec<SlotWait>, queue: QueueType, stage: PipelineStage) 
     }
 }
 
-/// Appends `submit` and links the previous submit on its queue to it, so
-/// queue order survives a drain that picks ready submits in any order.
-/// Returns the new submit's index.
 fn push_submit(column: &mut Vec<SubmitBatch>, submit: SubmitBatch) -> usize {
     let index = column.len();
     if index > 0 {
@@ -141,8 +136,6 @@ fn push_submit(column: &mut Vec<SubmitBatch>, submit: SubmitBatch) -> usize {
     index
 }
 
-/// The sync for every cell that needs one, in cell space. Splits are decided
-/// from this, so a wait and the split it forces can never disagree.
 fn derive(timelines: &[Timeline], wave_count: usize) -> Vec<[Option<CellSync>; 3]> {
     let mut cells: Vec<[Option<CellSync>; 3]> = (0..wave_count).map(|_| [None, None, None]).collect();
 
@@ -186,7 +179,7 @@ fn derive(timelines: &[Timeline], wave_count: usize) -> Vec<[Option<CellSync>; 3
                         Frame::Current => add_pending_wait(&mut cells, src.last(src_queue), dst.first(dst_queue), stage),
                         Frame::Previous => {
                             let at = dst.first(dst_queue);
-                            push_slot(&mut cells[at.batch][at.queue].get_or_insert_with(CellSync::default).previous_waits, QUEUES[src_queue], stage);
+                            push_slot_wait(&mut cells[at.batch][at.queue].get_or_insert_with(CellSync::default).previous_waits, QUEUES[src_queue], stage);
                         }
                     }
                 }
@@ -258,8 +251,6 @@ fn derive(timelines: &[Timeline], wave_count: usize) -> Vec<[Option<CellSync>; 3
     cells
 }
 
-/// A wait on `src`, recorded against the cell `dst`; the fold turns it into a
-/// submit wait and a signal.
 fn add_pending_wait(cells: &mut [[Option<CellSync>; 3]], src: BatchIndex, dst: BatchIndex, stage: PipelineStage) {
     debug_assert!(src < dst, "a wait must point forward: {src:?} -> {dst:?}");
     cells[dst.batch][dst.queue].get_or_insert_with(CellSync::default).waits.push(PendingWait {
@@ -268,9 +259,6 @@ fn add_pending_wait(cells: &mut [[Option<CellSync>; 3]], src: BatchIndex, dst: B
     });
 }
 
-/// The views of `dst` that `src` conflicts with, each with the range it covers
-/// (`None` = default view), in access order. A view already covered by an
-/// earlier one is skipped: the wider barrier transitions it too.
 fn conflicting_views(src: &AccessGroup, dst: &AccessGroup) -> Vec<(ImageViewRef, Option<ImageSubresources>)> {
     let mut views: Vec<(ImageViewRef, Option<ImageSubresources>)> = Vec::new();
 
@@ -364,7 +352,7 @@ fn attach_sync(submits: &mut [Vec<SubmitBatch>; 3], submit_of: &[[Option<usize>;
     submits[queue][index].acquire |= acquire;
     submits[queue][index].terminal |= terminal;
     for slot in previous_waits {
-        push_slot(&mut submits[queue][index].previous_waits, slot.queue, slot.stage);
+        push_slot_wait(&mut submits[queue][index].previous_waits, slot.queue, slot.stage);
     }
 
     let target = SubmitId {
@@ -393,8 +381,6 @@ fn attach_sync(submits: &mut [Vec<SubmitBatch>; 3], submit_of: &[[Option<usize>;
     }
 }
 
-/// Plans every submission of a scheduled, alias-resolved graph: the sync from
-/// `derive`, folded into submits by `build_submits`.
 pub(crate) fn build_submit_plan<'g, R, D>(timelines: &[Timeline], schedule: &Schedule, nodes: &[NodeDeclaration<'g, R, D>]) -> SubmitPlan {
     let cells = derive(timelines, schedule.batches.len());
 
