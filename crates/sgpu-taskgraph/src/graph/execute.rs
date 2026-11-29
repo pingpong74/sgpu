@@ -3,7 +3,7 @@ use smallvec::SmallVec;
 
 use super::ExternalWait;
 use super::ResourcePool;
-use super::compile::sync::{ExecutionBatch, SubmitId, SubmitPlan};
+use super::compile::sync::{Barriers, SubmitId, SubmitPlan};
 use super::timing::NodeTimingState;
 use crate::{
     graph::{Heap, NodeDeclaration},
@@ -192,7 +192,12 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
                 }
             }
 
-            self.record_barriers(ctx, &mut cmd, batch);
+            let before = if ctx.frame_fresh {
+                &batch.first_frame_barriers
+            } else {
+                &batch.before_barriers
+            };
+            self.record_barriers(ctx, &mut cmd, before);
 
             {
                 let mut exec = ExecutionContext {
@@ -216,6 +221,8 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
                 }
             }
 
+            self.record_barriers(ctx, &mut cmd, &batch.after_barriers);
+
             cmds.push(cmd);
         }
 
@@ -228,13 +235,7 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
         }
     }
 
-    fn record_barriers(&self, ctx: &FrameCtx<'_, D>, cmd: &mut sgpu::CommandBuffer, batch: &ExecutionBatch) {
-        let planned = if ctx.frame_fresh {
-            &batch.first_frame_barriers
-        } else {
-            &batch.before_barriers
-        };
-
+    fn record_barriers(&self, ctx: &FrameCtx<'_, D>, cmd: &mut sgpu::CommandBuffer, planned: &Barriers) {
         let images: SmallVec<[ImageBarrier; 8]> = planned
             .images
             .iter()

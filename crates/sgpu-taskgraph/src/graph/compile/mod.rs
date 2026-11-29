@@ -73,6 +73,12 @@ pub enum GraphError {
         /// The resource.
         resource: Resource,
     },
+    /// An image changes layout after being used on several queues, and no single
+    /// queue can record the transition: none of them supports all the stages involved.
+    CrossQueueTransition {
+        /// The resource.
+        resource: Resource,
+    },
 }
 
 impl std::fmt::Display for GraphError {
@@ -98,6 +104,7 @@ impl std::fmt::Display for GraphError {
             GraphError::PresentAfterAccess { resource } => write!(f, "{resource:?} is accessed after it was left in the Present state"),
             GraphError::PresentWithoutWrite { resource } => write!(f, "{resource:?} is presented without ever being written"),
             GraphError::TransientNotWrittenFirst { resource } => write!(f, "transient {resource:?} must start with a write; its contents are undefined before that"),
+            GraphError::CrossQueueTransition { resource } => write!(f, "{resource:?} changes layout after use on several queues and no queue supports all the stages involved; run those nodes on a more capable queue"),
         }
     }
 }
@@ -112,7 +119,7 @@ pub(crate) fn build<'g, R, D>(pool: &ResourcePool, nodes: &[NodeDeclaration<'g, 
     let heaps = build_alias_plan(pool, &timelines)?;
     assign_lane_waits(&heaps, &mut timelines);
 
-    Ok((build_submit_plan(&timelines, &schedule, nodes), heaps))
+    Ok((build_submit_plan(&timelines, &schedule, nodes)?, heaps))
 }
 
 #[cfg(test)]
@@ -135,7 +142,9 @@ mod tests {
     impl Node<(), ()> for TestNode {
         type Config = ();
 
-        fn declare(_: &(), _: &(), _: &mut NodeWriter) -> Self { TestNode }
+        fn declare(_: &(), _: &(), _: &mut NodeWriter) -> Self {
+            TestNode
+        }
 
         fn execute(&self, _: &(), _: &mut ExecutionContext<'_>) {}
     }
@@ -180,7 +189,9 @@ mod tests {
     }
 
     /// Every planned image barrier of every submit, in submission order.
-    fn barriers(plan: &SubmitPlan) -> Vec<CompiledImageBarrier> { plan.submits.iter().flatten().flat_map(|submit| submit.exec_batches.iter()).flat_map(|batch| batch.before_barriers.images.iter().cloned()).collect() }
+    fn barriers(plan: &SubmitPlan) -> Vec<CompiledImageBarrier> {
+        plan.submits.iter().flatten().flat_map(|submit| submit.exec_batches.iter()).flat_map(|batch| batch.before_barriers.images.iter().cloned()).collect()
+    }
 
     #[test]
     fn disjoint_views_share_one_group() {

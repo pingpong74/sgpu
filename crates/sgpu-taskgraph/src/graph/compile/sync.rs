@@ -2,7 +2,7 @@ use sgpu::{AccessType, ImageSubresources, PipelineStage, QueueType};
 
 use crate::{PassImageId, resource::ImageViewRef};
 
-use super::{NodeDeclaration, QUEUES, schedule::Schedule, timeline::*};
+use super::{GraphError, NodeDeclaration, QUEUES, schedule::Schedule, timeline::*};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct SubmitId {
@@ -39,6 +39,8 @@ pub(crate) struct ExecutionBatch {
     pub(crate) nodes: Vec<usize>,
     pub(crate) before_barriers: Barriers,
     pub(crate) first_frame_barriers: Barriers,
+    /// Recorded after the nodes, every frame
+    pub(crate) after_barriers: Barriers,
 }
 
 #[derive(Clone, Debug)]
@@ -89,12 +91,15 @@ struct CellSync {
     previous_waits: Vec<SlotWait>,
     before_barriers: Barriers,
     first_frame_barriers: Barriers,
+    after_barriers: Barriers,
     acquire: bool,
     terminal: bool,
 }
 
 impl CellSync {
-    fn splits(&self) -> bool { !self.waits.is_empty() || self.acquire || self.terminal }
+    fn splits(&self) -> bool {
+        !self.waits.is_empty() || self.acquire || self.terminal
+    }
 }
 
 /// A wait whose source is still a cell; the fold resolves it to a submit.
@@ -103,15 +108,28 @@ struct PendingWait {
     stage: PipelineStage,
 }
 
-/// Group Accesses with range opverlapping with provided range, None means whole image
-fn access_types(accesses: &[GroupAccess], range: Option<ImageSubresources>) -> Vec<AccessType> {
+/// Group Accesses made on queues `on` accepts with range overlapping with provided range, None means whole image
+fn access_types(accesses: &[GroupAccess], range: Option<ImageSubresources>, on: impl Fn(usize) -> bool) -> Vec<AccessType> {
     let mut types: Vec<AccessType> = Vec::new();
     for access in accesses {
-        if ranges_overlap(access.range, range) && !types.contains(&access.access) {
+        if on(access.queue) && ranges_overlap(access.range, range) && !types.contains(&access.access) {
             types.push(access.access);
         }
     }
     types
+}
+
+fn stages(accesses: &[AccessType]) -> PipelineStage {
+    accesses.iter().fold(PipelineStage::NONE, |acc, access| acc | access.stage())
+}
+
+pub(crate) fn supported_stages(queue: usize) -> PipelineStage {
+    let any_queue = PipelineStage::TOP_OF_PIPE | PipelineStage::BOTTOM_OF_PIPE | PipelineStage::ALL_COMMANDS | PipelineStage::HOST | PipelineStage::ALL_TRANSFER | PipelineStage::COPY;
+    match QUEUES[queue] {
+        QueueType::Graphics => PipelineStage::all(),
+        QueueType::Compute => any_queue | PipelineStage::COMPUTE_SHADER | PipelineStage::DRAW_INDIRECT | PipelineStage::ACCELERATION_STRUCTURE_BUILD | PipelineStage::ACCELERATION_STRUCTURE_COPY,
+        QueueType::Transfer => any_queue,
+    }
 }
 
 fn push_slot_wait(slots: &mut Vec<SlotWait>, queue: QueueType, stage: PipelineStage) {
@@ -136,7 +154,7 @@ fn push_submit(column: &mut Vec<SubmitBatch>, submit: SubmitBatch) -> usize {
     index
 }
 
-fn derive(timelines: &[Timeline], wave_count: usize) -> Vec<[Option<CellSync>; 3]> {
+fn derive(timelines: &[Timeline], wave_count: usize) -> Result<Vec<[Option<CellSync>; 3]>, GraphError> {
     let mut cells: Vec<[Option<CellSync>; 3]> = (0..wave_count).map(|_| [None, None, None]).collect();
 
     for (timeline_index, timeline) in timelines.iter().enumerate() {
@@ -170,40 +188,29 @@ fn derive(timelines: &[Timeline], wave_count: usize) -> Vec<[Option<CellSync>; 3
 
             let discard = group == 0 && dst.is_write() && (timeline.transient || src.has_present());
 
-            let stage = dst.stage();
-
-            // Add the wait
+            // Work on other queues is ordered by a semaphore wait, so barriers only ever name the
+            // accesses made on their own queue
             for dst_queue in dst.queues() {
                 for src_queue in src.queues().filter(|&queue| queue != dst_queue) {
-                    match previous.frame {
-                        Frame::Current => add_pending_wait(&mut cells, src.last(src_queue), dst.first(dst_queue), stage),
-                        Frame::Previous => {
-                            let at = dst.first(dst_queue);
-                            push_slot_wait(&mut cells[at.batch][at.queue].get_or_insert_with(CellSync::default).previous_waits, QUEUES[src_queue], stage);
-                        }
-                    }
+                    add_wait(&mut cells, src, src_queue, dst.first(dst_queue), previous.frame, dst.stage_on(dst_queue));
                 }
             }
 
-            // Add barrier
             match timeline.resource {
                 Resource::Image(image) => {
-                    let anchor = dst.first_batch();
-
                     // One barrier per view of `dst` that `src` conflicts with, each
                     // naming only the range it transitions.
                     for (view, range) in conflicting_views(src, dst) {
-                        let previous_accesses = access_types(&src.accesses, range);
-                        let next = access_types(&dst.accesses, range);
-                        let writes = next.iter().any(|access| access.is_write());
+                        // The first queue to touch the view transitions it
+                        let anchor = dst.accesses.iter().filter(|access| ranges_overlap(access.range, range)).map(|access| dst.first(access.queue)).min().expect("a conflicting view has an access");
 
-                        let steady = CompiledImageBarrier {
-                            image,
-                            view,
-                            previous: previous_accesses.clone(),
-                            next: next.clone(),
-                            discard: discard && writes,
-                        };
+                        let local = access_types(&src.accesses, range, |queue| queue == anchor.queue);
+                        let other = access_types(&src.accesses, range, |queue| queue != anchor.queue);
+                        let next = access_types(&dst.accesses, range, |queue| queue == anchor.queue);
+                        let writes = next.iter().any(|access| access.is_write());
+                        let discard = discard && writes;
+                        let transition = discard || access_types(&src.accesses, range, |_| true)[0].layout_differs(next[0]);
+
                         let first_frame = writes.then(|| CompiledImageBarrier {
                             image,
                             view,
@@ -212,30 +219,86 @@ fn derive(timelines: &[Timeline], wave_count: usize) -> Vec<[Option<CellSync>; 3
                             discard: true,
                         });
 
+                        let mut other_queues: Vec<usize> = src.accesses.iter().filter(|access| access.queue != anchor.queue && ranges_overlap(access.range, range)).map(|access| access.queue).collect();
+                        other_queues.sort_unstable();
+                        other_queues.dedup();
+                        let steady = if other.is_empty() || (!transition && !local.is_empty()) {
+                            // only this queue's own accesses need a barrier
+                            Some(local)
+                        } else if !transition {
+                            // same layout, the semaphore wait is all it takes
+                            None
+                        } else if supported_stages(anchor.queue).contains(stages(&other)) {
+                            // Transition here after the wait. The wait has to block the stages the
+                            // barrier waits on, or the barrier wouldn't be ordered after it.
+                            for &src_queue in &other_queues {
+                                let stage = stages(&access_types(&src.accesses, range, |queue| queue == src_queue));
+                                add_wait(&mut cells, src, src_queue, anchor, previous.frame, stage);
+                            }
+                            Some([local, other].concat())
+                        } else {
+                            // This queue can't name the other queue's stages: transition right after the
+                            // last use instead, on the queue that ran it, before it signals.
+                            let next = access_types(&dst.accesses, range, |_| true);
+                            match other_queues[..] {
+                                [src_queue] if local.is_empty() && supported_stages(src_queue).contains(stages(&next)) => {
+                                    let at = src.last(src_queue);
+                                    cells[at.batch][at.queue].get_or_insert_with(CellSync::default).after_barriers.images.push(CompiledImageBarrier {
+                                        image,
+                                        view,
+                                        previous: other,
+                                        next,
+                                        discard,
+                                    });
+                                }
+                                _ => {
+                                    return Err(GraphError::CrossQueueTransition {
+                                        resource: timeline.resource,
+                                    });
+                                }
+                            }
+                            None
+                        };
+
                         let cell = cells[anchor.batch][anchor.queue].get_or_insert_with(CellSync::default);
+                        let steady = steady.filter(|previous| !previous.is_empty() || discard).map(|previous| CompiledImageBarrier {
+                            image,
+                            view,
+                            previous,
+                            next: next.clone(),
+                            discard,
+                        });
                         match previous.frame {
                             Frame::Current => {
-                                cell.before_barriers.images.push(steady.clone());
-                                cell.first_frame_barriers.images.push(steady);
+                                if let Some(steady) = steady {
+                                    cell.before_barriers.images.push(steady.clone());
+                                    cell.first_frame_barriers.images.push(steady);
+                                }
                             }
                             Frame::Previous => {
-                                cell.before_barriers.images.push(steady);
+                                if let Some(steady) = steady {
+                                    cell.before_barriers.images.push(steady);
+                                }
                                 if let Some(first_frame) = first_frame {
                                     cell.first_frame_barriers.images.push(first_frame);
                                 }
                             }
                         }
-                    }
 
-                    for dst_queue in dst.queues().filter(|&queue| queue != anchor.queue) {
-                        add_pending_wait(&mut cells, anchor, dst.first(dst_queue), stage);
+                        // the other queues using the view wait for the transition
+                        for dst_queue in dst.queues().filter(|&queue| queue != anchor.queue) {
+                            add_pending_wait(&mut cells, anchor, dst.first(dst_queue), dst.stage_on(dst_queue));
+                        }
                     }
                 }
                 Resource::Buffer(_) => {
-                    let previous_accesses = access_types(&src.accesses, None);
-                    let next = access_types(&dst.accesses, None);
-
                     for dst_queue in dst.queues() {
+                        let previous_accesses = access_types(&src.accesses, None, |queue| queue == dst_queue);
+                        if previous_accesses.is_empty() {
+                            continue;
+                        }
+                        let next = access_types(&dst.accesses, None, |queue| queue == dst_queue);
+
                         let dst_batch = dst.first(dst_queue);
                         let cell = cells[dst_batch.batch][dst_batch.queue].get_or_insert_with(CellSync::default);
                         cell.before_barriers.add_global(&previous_accesses, &next);
@@ -248,7 +311,15 @@ fn derive(timelines: &[Timeline], wave_count: usize) -> Vec<[Option<CellSync>; 3
         }
     }
 
-    cells
+    Ok(cells)
+}
+
+/// Makes `dst` wait for the last use of `src` on `src_queue`
+fn add_wait(cells: &mut [[Option<CellSync>; 3]], src: &AccessGroup, src_queue: usize, dst: BatchIndex, frame: Frame, stage: PipelineStage) {
+    match frame {
+        Frame::Current => add_pending_wait(cells, src.last(src_queue), dst, stage),
+        Frame::Previous => push_slot_wait(&mut cells[dst.batch][dst.queue].get_or_insert_with(CellSync::default).previous_waits, QUEUES[src_queue], stage),
+    }
 }
 
 fn add_pending_wait(cells: &mut [[Option<CellSync>; 3]], src: BatchIndex, dst: BatchIndex, stage: PipelineStage) {
@@ -339,6 +410,7 @@ fn attach_sync(submits: &mut [Vec<SubmitBatch>; 3], submit_of: &[[Option<usize>;
         previous_waits,
         before_barriers,
         first_frame_barriers,
+        after_barriers,
         acquire,
         terminal,
     } = sync;
@@ -348,6 +420,7 @@ fn attach_sync(submits: &mut [Vec<SubmitBatch>; 3], submit_of: &[[Option<usize>;
     let exec = &mut submits[queue][index].exec_batches[batch];
     exec.before_barriers = before_barriers;
     exec.first_frame_barriers = first_frame_barriers;
+    exec.after_barriers = after_barriers;
 
     submits[queue][index].acquire |= acquire;
     submits[queue][index].terminal |= terminal;
@@ -381,10 +454,10 @@ fn attach_sync(submits: &mut [Vec<SubmitBatch>; 3], submit_of: &[[Option<usize>;
     }
 }
 
-pub(crate) fn build_submit_plan<'g, R, D>(timelines: &[Timeline], schedule: &Schedule, nodes: &[NodeDeclaration<'g, R, D>]) -> SubmitPlan {
-    let cells = derive(timelines, schedule.batches.len());
+pub(crate) fn build_submit_plan<'g, R, D>(timelines: &[Timeline], schedule: &Schedule, nodes: &[NodeDeclaration<'g, R, D>]) -> Result<SubmitPlan, GraphError> {
+    let cells = derive(timelines, schedule.batches.len())?;
 
-    SubmitPlan {
+    Ok(SubmitPlan {
         submits: build_submits(schedule, nodes, cells),
-    }
+    })
 }

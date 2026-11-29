@@ -30,6 +30,8 @@ pub(crate) struct BatchIndex {
 #[derive(Clone, Debug, Copy)]
 pub(crate) struct GroupAccess {
     pub(crate) access: AccessType,
+    /// Index of the queue the accessing node runs on.
+    pub(crate) queue: usize,
     pub(crate) view: ImageViewRef,
     /// The subresources this access touches. `None` means the whole image
     /// (its default view) or a buffer, and overlaps every other range.
@@ -51,7 +53,8 @@ impl AccessGroup {
 
     pub(crate) fn has_present(&self) -> bool { self.accesses.iter().any(|access| access.access == AccessType::Present) }
 
-    pub(crate) fn stage(&self) -> PipelineStage { self.accesses.iter().fold(PipelineStage::NONE, |acc, access| acc | access.access.stage()) }
+    /// Stages of the accesses made on `queue`.
+    pub(crate) fn stage_on(&self, queue: usize) -> PipelineStage { self.accesses.iter().filter(|access| access.queue == queue).fold(PipelineStage::NONE, |acc, access| acc | access.access.stage()) }
 
     /// Assigns Group spans
     pub(crate) fn assign_group_span(&mut self, task_to_batch: &[usize]) {
@@ -215,6 +218,7 @@ pub(crate) fn build_timelines<'g, R, D>(pool: &ResourcePool, nodes: &[NodeDeclar
             if let Err((first, second)) = timelines[timeline].push_group(
                 GroupAccess {
                     access: img_use.access,
+                    queue: queue_index,
                     view: img_use.view,
                     range: match img_use.view {
                         ImageViewRef::Default => None,
@@ -253,6 +257,7 @@ pub(crate) fn build_timelines<'g, R, D>(pool: &ResourcePool, nodes: &[NodeDeclar
             if let Err((first, second)) = timelines[timeline].push_group(
                 GroupAccess {
                     access,
+                    queue: queue_index,
                     view: ImageViewRef::Default,
                     range: None,
                 },
