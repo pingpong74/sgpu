@@ -8,10 +8,10 @@ pub(crate) use self::resources::{InnerBuffer, InnerImage, ResourcePool};
 use self::timing::NodeTimingState;
 pub use self::timing::{FrameTimings, NodeTiming};
 use crate::node::{ExecutionContext, Node, NodeWriter, PresentNode};
-use crate::resource::{PassBufferId, PassImageId};
+use crate::resource::{PassBlasId, PassBufferId, PassImageId, PassTlasId};
 use compile::{GraphError, NodeDeclaration};
 use execute::{CompiledGraph, RuntimeInfo};
-use sgpu::{AcquiredImage, Buffer, BufferDescription, Counter, Image, ImageDescription, PipelineStage, QueueType};
+use sgpu::{AcquiredImage, Blas, Buffer, BufferDescription, Counter, Image, ImageDescription, PipelineStage, QueueType, Tlas};
 
 /// A counter wait that comes from outside the graph.
 #[derive(Clone, Copy)]
@@ -89,6 +89,27 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
         self.pool.push_buffer(InnerBuffer::External(buffer))
     }
 
+    /// Register a `Tlas` the graph synchronizes but does not own.
+    ///
+    /// Register the AS object itself, not the storage buffer behind it: the
+    /// graph orders the object, and a second registration of that storage
+    /// would be a separate, unrelated resource. The user keeps ownership —
+    /// destroying it after the graph is gone.
+    pub fn add_tlas(&mut self, tlas: Tlas) -> PassTlasId {
+        assert!(!self.pool.has_tlas(tlas), "this Tlas is already registered with the graph");
+        self.compiled = None;
+        self.pool.push_tlas(tlas)
+    }
+
+    /// Register a `Blas` the graph synchronizes but does not own.
+    ///
+    /// As with [`Self::add_tlas`]: register the AS object, not its storage.
+    pub fn add_blas(&mut self, blas: Blas) -> PassBlasId {
+        assert!(!self.pool.has_blas(blas), "this Blas is already registered with the graph");
+        self.compiled = None;
+        self.pool.push_blas(blas)
+    }
+
     /// Create persistent buffers owned by the graph
     /// Not used for aliasing
     pub fn create_persistent_buffer(&mut self, desc: &BufferDescription) -> PassBufferId {
@@ -133,10 +154,14 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
     }
 
     /// Rebind an external image
-    pub fn set_image(&mut self, id: PassImageId, image: Image) { self.pool.set_image(id, image) }
+    pub fn set_image(&mut self, id: PassImageId, image: Image) {
+        self.pool.set_image(id, image)
+    }
 
     /// Rebind an external buffer
-    pub fn set_buffer(&mut self, id: PassBufferId, buffer: Buffer) { self.pool.set_buffer(id, buffer) }
+    pub fn set_buffer(&mut self, id: PassBufferId, buffer: Buffer) {
+        self.pool.set_buffer(id, buffer)
+    }
 
     /// Resizes all resize able resources
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -164,6 +189,7 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
                     queue: entry.queue,
                     images: w.image_accesses,
                     buffers: w.buffer_accesses,
+                    as_accesses: w.as_accesses,
                     built,
                 }
             })
@@ -187,7 +213,9 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
     }
 
     /// Execute the task graph with given data, iamge and waits
-    pub fn execute(&mut self, data: &D, acquired: Option<&AcquiredImage>, external_waits: &[ExternalWait]) -> Counter { self.compiled.as_mut().expect("Task graph is not compiled").run(&mut self.pool, self.node_timing_enabled, &mut self.node_timing, acquired, external_waits, data) }
+    pub fn execute(&mut self, data: &D, acquired: Option<&AcquiredImage>, external_waits: &[ExternalWait]) -> Counter {
+        self.compiled.as_mut().expect("Task graph is not compiled").run(&mut self.pool, self.node_timing_enabled, &mut self.node_timing, acquired, external_waits, data)
+    }
 
     /// Enable or disable automatic per-node GPU timing.
     pub fn set_node_timing(&mut self, enabled: bool) {
@@ -203,7 +231,9 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
     }
 
     /// Whether automatic per-node GPU timing is enabled.
-    pub fn node_timing_enabled(&self) -> bool { self.node_timing_enabled }
+    pub fn node_timing_enabled(&self) -> bool {
+        self.node_timing_enabled
+    }
 
     /// Read timings from the most recently executed timed frame.
     pub fn node_timings(&self) -> Option<FrameTimings> {
@@ -259,7 +289,9 @@ pub(crate) trait ErasedNode<R, D> {
 }
 
 impl<R, D, N: Node<R, D>> ErasedNode<R, D> for N {
-    fn execute(&self, data: &D, ctx: &mut ExecutionContext<'_>) { Node::execute(self, data, ctx) }
+    fn execute(&self, data: &D, ctx: &mut ExecutionContext<'_>) {
+        Node::execute(self, data, ctx)
+    }
 }
 
 struct NodeEntry<'g, R, D> {

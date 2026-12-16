@@ -8,4 +8,5 @@ mod resources;
 mod swapchain;
 
 pub(crate) use context::Context;
+pub(crate) use device::Device;
 pub(crate) use swapchain::*;

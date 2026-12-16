@@ -1,7 +1,7 @@
 use ash::vk;
 use gpu_allocator::vulkan::Allocation;
 
-use crate::ImageUsage;
+use crate::{AccelerationStructureFlags, BlasGeometry, ImageUsage};
 
 use std::sync::Arc;
 
@@ -15,6 +15,17 @@ pub(crate) struct InnerBuffer {
     pub(crate) size: u64,
     pub(crate) mapped_ptr: Option<*mut u8>,
     pub(crate) allocation: AllocationSource,
+    pub(crate) device_address: u64,
+}
+
+pub(crate) struct InnerAccelerationStructure {
+    pub(crate) accel: vk::AccelerationStructureKHR,
+    pub(crate) device_address: u64,
+    pub(crate) flags: AccelerationStructureFlags,
+    // only for tlas
+    pub(crate) max_instances: Option<u32>,
+    // only for blas
+    pub(crate) geometries: Vec<BlasGeometry>,
 }
 
 pub(crate) struct InnerImageView {

@@ -13,7 +13,9 @@ pub(crate) struct Queues {
 }
 
 impl Queues {
-    pub(crate) fn get_queue(&self, queue_type: QueueType) -> &Queue { &self.queues[self.queue_type_to_queue[queue_type as usize]] }
+    pub(crate) fn get_queue(&self, queue_type: QueueType) -> &Queue {
+        &self.queues[self.queue_type_to_queue[queue_type as usize]]
+    }
 }
 
 pub(crate) struct Queue {
@@ -166,7 +168,9 @@ impl CommandPool {
 }
 
 impl Drop for CommandPool {
-    fn drop(&mut self) { self.ctx.device.destroy_command_pool(self.pool); }
+    fn drop(&mut self) {
+        self.ctx.device.destroy_command_pool(self.pool);
+    }
 }
 
 pub(crate) struct CommandPoolRing {
@@ -213,7 +217,9 @@ impl CommandPoolRing {
     }
 
     // just gets called by vkSubmit
-    fn mark_submitted(&mut self, pool_idx: usize, counter: Counter) { self.pools[pool_idx].last_signal = Some(counter); }
+    fn mark_submitted(&mut self, pool_idx: usize, counter: Counter) {
+        self.pools[pool_idx].last_signal = Some(counter);
+    }
 }
 
 pub(crate) struct ThreadCommandPools {
@@ -235,5 +241,7 @@ impl ThreadCommandPools {
         }
     }
 
-    pub(crate) fn mark_submitted(&mut self, queue_type: QueueType, pool_idx: usize, counter: Counter) { self.rings[self.queue_type_to_queue[queue_type as usize]].mark_submitted(pool_idx, counter); }
+    pub(crate) fn mark_submitted(&mut self, queue_type: QueueType, pool_idx: usize, counter: Counter) {
+        self.rings[self.queue_type_to_queue[queue_type as usize]].mark_submitted(pool_idx, counter);
+    }
 }

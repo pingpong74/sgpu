@@ -54,7 +54,7 @@ impl Application for App {
             depth_stencil: DepthStencilState::DISABLED,
             blend_mode: BlendMode::Opaque,
             outputs: PipelineOutputs {
-                color: &[Format::Rgba16Float],
+                color: &[swapchain.format()],
                 depth: None,
                 stencil: None,
             },
@@ -169,7 +169,9 @@ impl Application for App {
         self.swapchain.present(&swapchain_img, render_finish);
     }
 
-    fn resize(&mut self, width: u32, height: u32) { self.swapchain.resize(width, height); }
+    fn resize(&mut self, width: u32, height: u32) {
+        self.swapchain.resize(width, height);
+    }
 }
 
 impl Drop for App {
@@ -180,4 +182,6 @@ impl Drop for App {
     }
 }
 
-fn main() { run::<App>(); }
+fn main() {
+    run::<App>();
+}

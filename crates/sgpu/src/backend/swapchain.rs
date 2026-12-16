@@ -128,20 +128,27 @@ impl InnerSwapchain {
         let requested_format = swapchain_description.format.to_vk();
 
         let surface_format = {
-            support.formats.iter().copied().find(|f| f.format == requested_format && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR).or_else(|| support.formats.iter().copied().find(|f| f.format != vk::Format::UNDEFINED && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)).unwrap_or_else(
-                || {
+            support
+                .formats
+                .iter()
+                .copied()
+                .find(|f| f.format == requested_format && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+                .or_else(|| {
                     // if there is a single Format::UNDEFINED, we can use any format
-                    let fallback = support.formats.iter().copied().find(|f| f.format != vk::Format::UNDEFINED).unwrap_or(vk::SurfaceFormatKHR {
+                    Some(support.formats.iter().copied().find(|f| f.format != vk::Format::UNDEFINED && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR).unwrap_or(vk::SurfaceFormatKHR {
                         format: requested_format,
                         color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
-                    });
-                    println!("Requested swapchain format {:?} is not supported; using {:?}", swapchain_description.format, fallback);
-                    fallback
-                },
-            )
+                    }))
+                })
+                .unwrap()
         };
 
         let actual_format = Format::from_vk(surface_format.format).unwrap_or_else(|| panic!("swapchain selected Vulkan format {:?}, which sgpu::Format does not model yet", surface_format.format));
+
+        // report back if the selected format is different from the one asked for.
+        if surface_format.format != requested_format {
+            println!("Requested swapchain format {:?} is not supported; using {:?}. Build pipelines with swapchain.format().", swapchain_description.format, actual_format);
+        }
 
         let extent = {
             if support.capabilities.current_extent.width != u32::MAX {

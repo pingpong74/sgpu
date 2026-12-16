@@ -1,4 +1,9 @@
-use crate::{backend::Context, commands::rendering_recorder::*, swapchain::AcquiredImage, *};
+use crate::{
+    backend::{Context, Device},
+    commands::rendering_recorder::*,
+    swapchain::AcquiredImage,
+    *,
+};
 use ash::vk;
 use slotmap::{DefaultKey, Key};
 use smallvec::SmallVec;
@@ -57,7 +62,9 @@ bitflags::bitflags! {
 
 impl PipelineStage {
     #[inline]
-    pub const fn to_vk(self) -> vk::PipelineStageFlags2 { vk::PipelineStageFlags2::from_raw(self.bits()) }
+    pub const fn to_vk(self) -> vk::PipelineStageFlags2 {
+        vk::PipelineStageFlags2::from_raw(self.bits())
+    }
 }
 
 // Render begin info
@@ -162,10 +169,14 @@ impl ClearValue {
     }
 
     /// Common helper for zero clear
-    pub const fn black() -> Self { Self::ColorFloat([0.0, 0.0, 0.0, 1.0]) }
+    pub const fn black() -> Self {
+        Self::ColorFloat([0.0, 0.0, 0.0, 1.0])
+    }
 
     /// Common helper for white clear
-    pub const fn white() -> Self { Self::ColorFloat([1.0, 1.0, 1.0, 1.0]) }
+    pub const fn white() -> Self {
+        Self::ColorFloat([1.0, 1.0, 1.0, 1.0])
+    }
 
     /// Common helper for depth clear
     pub const fn depth_one() -> Self {
@@ -213,7 +224,9 @@ bitflags::bitflags! {
 }
 
 impl RenderingFlags {
-    pub const fn to_vk(self) -> vk::RenderingFlags { vk::RenderingFlags::from_raw(self.bits()) }
+    pub const fn to_vk(self) -> vk::RenderingFlags {
+        vk::RenderingFlags::from_raw(self.bits())
+    }
 }
 pub struct RenderingBeginInfo<'a> {
     pub render_area: RenderArea,
@@ -261,7 +274,7 @@ pub struct CommandBuffer {
 }
 
 impl CommandBuffer {
-    pub fn fill_buffer(&mut self, buffer: &Buffer, offset: u64, size: u64, data: u32) {
+    pub fn fill_buffer(&mut self, buffer: Buffer, offset: u64, size: u64, data: u32) {
         let ctx = self.ctx;
 
         unsafe {
@@ -336,42 +349,42 @@ impl CommandBuffer {
         }
     }
 
-    pub fn draw_indirect(&mut self, buffer: &Buffer, offset: u64, draw_count: u32, stride: u32) {
+    pub fn draw_indirect(&mut self, buffer: Buffer, offset: u64, draw_count: u32, stride: u32) {
         let ctx = self.ctx;
         unsafe {
             ctx.device.handle.cmd_draw_indirect(self.handle, buffer.raw, offset, draw_count, stride);
         }
     }
 
-    pub fn draw_indexed_indirect(&mut self, buffer: &Buffer, offset: u64, draw_count: u32, stride: u32) {
+    pub fn draw_indexed_indirect(&mut self, buffer: Buffer, offset: u64, draw_count: u32, stride: u32) {
         let ctx = self.ctx;
         unsafe {
             ctx.device.handle.cmd_draw_indexed_indirect(self.handle, buffer.raw, offset, draw_count, stride);
         }
     }
 
-    pub fn draw_indirect_count(&mut self, buffer: &Buffer, offset: u64, count_buffer: &Buffer, count_offset: u64, max_draw_count: u32, stride: u32) {
+    pub fn draw_indirect_count(&mut self, buffer: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_draw_count: u32, stride: u32) {
         let ctx = self.ctx;
         unsafe {
             ctx.device.handle.cmd_draw_indirect_count(self.handle, buffer.raw, offset, count_buffer.raw, count_offset, max_draw_count, stride);
         }
     }
 
-    pub fn draw_indexed_indirect_count(&mut self, buffer: &Buffer, offset: u64, count_buffer: &Buffer, count_offset: u64, max_draw_count: u32, stride: u32) {
+    pub fn draw_indexed_indirect_count(&mut self, buffer: Buffer, offset: u64, count_buffer: Buffer, count_offset: u64, max_draw_count: u32, stride: u32) {
         let ctx = self.ctx;
         unsafe {
             ctx.device.handle.cmd_draw_indexed_indirect_count(self.handle, buffer.raw, offset, count_buffer.raw, count_offset, max_draw_count, stride);
         }
     }
 
-    pub fn dispatch_indirect(&mut self, buffer: &Buffer, offset: u64) {
+    pub fn dispatch_indirect(&mut self, buffer: Buffer, offset: u64) {
         let ctx = self.ctx;
         unsafe {
             ctx.device.handle.cmd_dispatch_indirect(self.handle, buffer.raw, offset);
         }
     }
 
-    pub fn update_buffer<T: Copy>(&mut self, buffer: &Buffer, offset: u64, data: &[T]) {
+    pub fn update_buffer<T: Copy>(&mut self, buffer: Buffer, offset: u64, data: &[T]) {
         let ctx = self.ctx;
         let ptr = data.as_ptr() as *const u8;
         let len = std::mem::size_of_val(data);
@@ -380,7 +393,7 @@ impl CommandBuffer {
         }
     }
 
-    pub fn copy_buffer_to_image(&mut self, src_buffer: &Buffer, dst_image: &Image, regions: &[BufferImageCopyRegion]) {
+    pub fn copy_buffer_to_image(&mut self, src_buffer: Buffer, dst_image: Image, regions: &[BufferImageCopyRegion]) {
         let ctx = self.ctx;
         let regions_vk: SmallVec<[vk::BufferImageCopy; 4]> = regions.iter().map(|r| r.to_vk(dst_image.format)).collect();
         unsafe {
@@ -388,7 +401,7 @@ impl CommandBuffer {
         }
     }
 
-    pub fn copy_image_to_buffer(&mut self, src_image: &Image, dst_buffer: &Buffer, regions: &[BufferImageCopyRegion]) {
+    pub fn copy_image_to_buffer(&mut self, src_image: Image, dst_buffer: Buffer, regions: &[BufferImageCopyRegion]) {
         let ctx = self.ctx;
         let regions_vk: SmallVec<[vk::BufferImageCopy; 4]> = regions.iter().map(|r| r.to_vk(src_image.format)).collect();
         unsafe {
@@ -396,7 +409,7 @@ impl CommandBuffer {
         }
     }
 
-    pub fn copy_image(&mut self, src_image: &Image, dst_image: &Image, region: &ImageCopyRegion) {
+    pub fn copy_image(&mut self, src_image: Image, dst_image: Image, region: &ImageCopyRegion) {
         let ctx = self.ctx;
         let region_vk = region.to_vk(src_image.format, dst_image.format);
         unsafe {
@@ -404,7 +417,7 @@ impl CommandBuffer {
         }
     }
 
-    pub fn blit_image(&mut self, src_image: &Image, dst_image: &Image, regions: &[BlitRegion], filter: Filter) {
+    pub fn blit_image(&mut self, src_image: Image, dst_image: Image, regions: &[BlitRegion], filter: Filter) {
         let ctx = self.ctx;
         let regions_vk: SmallVec<[vk::ImageBlit; 4]> = regions.iter().map(|r| r.to_vk(src_image.format, dst_image.format)).collect();
         unsafe {
@@ -412,8 +425,67 @@ impl CommandBuffer {
         }
     }
 
-    // TODO: use a scratch?
-    // give seperate struct or smt man
+    pub fn build_blas(&mut self, mode: BlasBuild, scratch: Buffer) {
+        let ctx = self.ctx;
+        let dst = mode.dst();
+
+        let (flags, geometries) = {
+            let guard = ctx.acceleration_structures.read().unwrap();
+            let inner = guard.get(dst.id).expect("Invalid Blas");
+            assert!(inner.max_instances.is_none(), "Not a Blas");
+            (inner.flags, inner.geometries.clone())
+        };
+
+        let geo = blas_geometry_vk(&geometries);
+        let scratch_address = align_up(scratch.device_address, ctx.device.as_scratch_alignment);
+
+        let build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+            .flags(flags.to_vk())
+            .mode(mode.to_vk())
+            .src_acceleration_structure(mode.src().map_or(vk::AccelerationStructureKHR::null(), |src| src.raw))
+            .dst_acceleration_structure(dst.raw)
+            .geometries(&geo.geometries)
+            .scratch_data(vk::DeviceOrHostAddressKHR {
+                device_address: scratch_address,
+            });
+
+        unsafe {
+            ctx.device.acceleration_structure_funcs.as_ref().expect("Ray tracing must be enabled for Acceleration structures").cmd_build_acceleration_structures(self.handle, &[build_info], &[&geo.ranges]);
+        }
+    }
+
+    pub fn build_tlas(&mut self, mode: TlasBuild, instances: Buffer, scratch: Buffer) {
+        let ctx = self.ctx;
+        let dst = mode.dst();
+        let (flags, max_instances) = {
+            let guard = ctx.acceleration_structures.read().unwrap();
+            let inner = guard.get(dst.id).expect("Invalid Tlas");
+            (inner.flags, inner.max_instances.expect("Not a Tlas"))
+        };
+
+        assert!(instances.size % BLAS_INSTANCE_SIZE == 0, "TLAS instance buffer of {} bytes ends in a partial {} byte instance record", instances.size, BLAS_INSTANCE_SIZE);
+        let instance_count = u32::try_from(instances.size / BLAS_INSTANCE_SIZE).expect("A TLAS holds at most u32::MAX instances");
+        assert!(instance_count > 0, "A TLAS needs at least one instance");
+        assert!(instance_count <= max_instances, "TLAS was sized for {} instances, its buffer holds {}", max_instances, instance_count);
+
+        let (geometry, range) = Device::tlas_geometry_vk(instances.device_address, instance_count);
+        let geometries = [geometry];
+        let scratch_address = align_up(scratch.device_address, ctx.device.as_scratch_alignment);
+
+        let src_acceleration_structure = mode.src().map_or(vk::AccelerationStructureKHR::null(), |src| src.raw);
+
+        let build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default().ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL).flags(flags.to_vk()).mode(mode.to_vk()).src_acceleration_structure(src_acceleration_structure).dst_acceleration_structure(dst.raw).geometries(&geometries).scratch_data(
+            vk::DeviceOrHostAddressKHR {
+                device_address: scratch_address,
+            },
+        );
+
+        unsafe {
+            ctx.device.acceleration_structure_funcs.as_ref().expect("Ray tracing must be enabled for Acceleration structures").cmd_build_acceleration_structures(self.handle, &[build_info], &[&[range]]);
+        }
+    }
+
     pub fn begin_rendering<F: FnOnce(RenderRecorder)>(&mut self, rendering_begin_info: &RenderingBeginInfo, f: F) {
         let ctx = self.ctx;
         let mut color_attachment_info = SmallVec::<[vk::RenderingAttachmentInfo; 3]>::new();
@@ -488,4 +560,8 @@ impl CommandBuffer {
             ctx.device.handle.cmd_end_rendering(self.handle);
         }
     }
+}
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    value.div_ceil(alignment) * alignment
 }

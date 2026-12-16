@@ -3,10 +3,13 @@
 
 use core::marker::PhantomData;
 
+use glam::{Vec2, Vec3};
 use spirv_std::arch;
 use spirv_std::byte_addressable_buffer::ByteAddressableBuffer;
 use spirv_std::memory::{Scope, Semantics};
 use spirv_std::{RuntimeArray, Sampler, TypedBuffer};
+
+use spirv_std::ray_tracing::{AccelerationStructure, CandidateIntersection, CommittedIntersection, RayFlags, RayQuery};
 
 use spirv_std::image::{Cubemap, Image1d, Image1dI, Image1dU, Image2d, Image2dI, Image2dU, Image3d, Image3dI, Image3dU, StorageImage1d, StorageImage1dI, StorageImage1dU, StorageImage2d, StorageImage2dI, StorageImage2dU, StorageImage3d, StorageImage3dI, StorageImage3dU};
 
@@ -15,6 +18,8 @@ pub const SAMPLED_IMAGE_BINDING: u32 = 0;
 pub const STORAGE_IMAGE_BINDING: u32 = 1;
 pub const BINDLESS_BUFFER_BINDING: u32 = 2;
 pub const SAMPLER_BINDING: u32 = 3;
+pub const ACCELERATION_STRUCTURE_BINDING: u32 = 4;
+
 pub const MAX_PUSH_CONSTANT_SIZE: usize = 256;
 
 pub type BindlessBuffers = RuntimeArray<TypedBuffer<[u32]>>;
@@ -83,7 +88,9 @@ pub struct SampledImageId {
 
 impl SampledImageId {
     #[inline]
-    pub const fn new(id: u32) -> Self { Self { id } }
+    pub const fn new(id: u32) -> Self {
+        Self { id }
+    }
 }
 
 #[repr(transparent)]
@@ -94,7 +101,9 @@ pub struct SamplerId {
 
 impl SamplerId {
     #[inline]
-    pub const fn new(id: u32) -> Self { Self { id } }
+    pub const fn new(id: u32) -> Self {
+        Self { id }
+    }
 
     pub fn get_sampler(id: SamplerId) -> &'static Sampler {
         #[cfg(target_arch = "spirv")]
@@ -136,12 +145,20 @@ impl<T> ReadOnlyBuffer<'_, T> {
             _marker: PhantomData,
         }
     }
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        self.data
+    }
 
     #[inline]
-    pub fn load(&self, byte_offset: u32) -> T { unsafe { ByteAddressableBuffer::from_slice(self.data).load(byte_offset) } }
+    pub fn load(&self, byte_offset: u32) -> T {
+        unsafe { ByteAddressableBuffer::from_slice(self.data).load(byte_offset) }
+    }
 
     #[inline]
-    pub fn load_indexed(&self, index: u32) -> T { self.load(index * core::mem::size_of::<T>() as u32) }
+    pub fn load_indexed(&self, index: u32) -> T {
+        self.load(index * core::mem::size_of::<T>() as u32)
+    }
 }
 
 pub struct ReadWriteBuffer<'a, T> {
@@ -159,10 +176,14 @@ impl<T> ReadWriteBuffer<'_, T> {
         }
     }
     #[inline]
-    pub fn load(&self, byte_offset: u32) -> T { unsafe { ByteAddressableBuffer::from_slice(self.data).load(byte_offset) } }
+    pub fn load(&self, byte_offset: u32) -> T {
+        unsafe { ByteAddressableBuffer::from_slice(self.data).load(byte_offset) }
+    }
 
     #[inline]
-    pub fn load_indexed(&self, index: u32) -> T { self.load(index * core::mem::size_of::<T>() as u32) }
+    pub fn load_indexed(&self, index: u32) -> T {
+        self.load(index * core::mem::size_of::<T>() as u32)
+    }
 
     #[inline]
     pub fn store(&mut self, value: T, byte_offset: u32) {
@@ -171,21 +192,31 @@ impl<T> ReadWriteBuffer<'_, T> {
     }
 
     #[inline]
-    pub fn store_indexed(&mut self, value: T, index: u32) { self.store(value, index * core::mem::size_of::<T>() as u32) }
+    pub fn store_indexed(&mut self, value: T, index: u32) {
+        self.store(value, index * core::mem::size_of::<T>() as u32)
+    }
 }
 
 impl ReadWriteBuffer<'_, u32> {
     #[inline]
-    pub fn interlocked_add(&mut self, byte_offset: u32, value: u32) -> u32 { unsafe { arch::atomic_i_add::<u32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) } }
+    pub fn interlocked_add(&mut self, byte_offset: u32, value: u32) -> u32 {
+        unsafe { arch::atomic_i_add::<u32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) }
+    }
 
     #[inline]
-    pub fn interlocked_min(&mut self, byte_offset: u32, value: u32) -> u32 { unsafe { arch::atomic_u_min::<u32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) } }
+    pub fn interlocked_min(&mut self, byte_offset: u32, value: u32) -> u32 {
+        unsafe { arch::atomic_u_min::<u32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) }
+    }
 
     #[inline]
-    pub fn interlocked_max(&mut self, byte_offset: u32, value: u32) -> u32 { unsafe { arch::atomic_u_max::<u32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) } }
+    pub fn interlocked_max(&mut self, byte_offset: u32, value: u32) -> u32 {
+        unsafe { arch::atomic_u_max::<u32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) }
+    }
 
     #[inline]
-    pub fn interlocked_compare_exchange(&mut self, byte_offset: u32, compare: u32, value: u32) -> u32 { unsafe { arch::atomic_compare_exchange::<u32, ATOMIC_SCOPE, ATOMIC_SEMANTICS, ATOMIC_SEMANTICS>(self.word(byte_offset), value, compare) } }
+    pub fn interlocked_compare_exchange(&mut self, byte_offset: u32, compare: u32, value: u32) -> u32 {
+        unsafe { arch::atomic_compare_exchange::<u32, ATOMIC_SCOPE, ATOMIC_SEMANTICS, ATOMIC_SEMANTICS>(self.word(byte_offset), value, compare) }
+    }
 
     fn word(&mut self, byte_offset: u32) -> &mut u32 {
         assert!(byte_offset.is_multiple_of(4), "atomic byte offset must be 4-byte aligned");
@@ -195,16 +226,24 @@ impl ReadWriteBuffer<'_, u32> {
 
 impl ReadWriteBuffer<'_, i32> {
     #[inline]
-    pub fn interlocked_add(&mut self, byte_offset: u32, value: i32) -> i32 { unsafe { arch::atomic_i_add::<i32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) } }
+    pub fn interlocked_add(&mut self, byte_offset: u32, value: i32) -> i32 {
+        unsafe { arch::atomic_i_add::<i32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) }
+    }
 
     #[inline]
-    pub fn interlocked_min(&mut self, byte_offset: u32, value: i32) -> i32 { unsafe { arch::atomic_s_min::<i32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) } }
+    pub fn interlocked_min(&mut self, byte_offset: u32, value: i32) -> i32 {
+        unsafe { arch::atomic_s_min::<i32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) }
+    }
 
     #[inline]
-    pub fn interlocked_max(&mut self, byte_offset: u32, value: i32) -> i32 { unsafe { arch::atomic_s_max::<i32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) } }
+    pub fn interlocked_max(&mut self, byte_offset: u32, value: i32) -> i32 {
+        unsafe { arch::atomic_s_max::<i32, ATOMIC_SCOPE, ATOMIC_SEMANTICS>(self.word(byte_offset), value) }
+    }
 
     #[inline]
-    pub fn interlocked_compare_exchange(&mut self, byte_offset: u32, compare: i32, value: i32) -> i32 { unsafe { arch::atomic_compare_exchange::<i32, ATOMIC_SCOPE, ATOMIC_SEMANTICS, ATOMIC_SEMANTICS>(self.word(byte_offset), value, compare) } }
+    pub fn interlocked_compare_exchange(&mut self, byte_offset: u32, compare: i32, value: i32) -> i32 {
+        unsafe { arch::atomic_compare_exchange::<i32, ATOMIC_SCOPE, ATOMIC_SEMANTICS, ATOMIC_SEMANTICS>(self.word(byte_offset), value, compare) }
+    }
 
     fn word(&mut self, byte_offset: u32) -> &mut i32 {
         assert!(byte_offset.is_multiple_of(4), "atomic byte offset must be 4-byte aligned");
@@ -212,8 +251,9 @@ impl ReadWriteBuffer<'_, i32> {
     }
 }
 
-// # Safety:
-// Usage of raw spriv
+/// # Safety
+/// The binding is declared by raw SPIR-V in the calling shader's descriptor
+/// set; it only exists inside a shader that has that set.
 pub unsafe fn bindless_buffers() -> &'static BindlessBuffers {
     #[cfg(target_arch = "spirv")]
     {
@@ -236,8 +276,8 @@ pub unsafe fn bindless_buffers() -> &'static BindlessBuffers {
     unimplemented!()
 }
 
-// # Safety:
-// Usage of raw spriv
+/// # Safety
+/// As [`bindless_buffers`], and the shader may write through the result.
 pub unsafe fn bindless_buffers_mut() -> &'static mut BindlessBuffers {
     #[cfg(target_arch = "spirv")]
     {
@@ -303,27 +343,22 @@ macro_rules! image_getters {
     };
 }
 
-// Sampled 1D array
 pub type Image1dArray = spirv_std::Image!(1D, type = f32, sampled, arrayed);
 pub type Image1dArrayU = spirv_std::Image!(1D, type = u32, sampled, arrayed);
 pub type Image1dArrayI = spirv_std::Image!(1D, type = i32, sampled, arrayed);
 
-// Sampled 2D array
 pub type Image2dArray = spirv_std::Image!(2D, type = f32, sampled, arrayed);
 pub type Image2dArrayU = spirv_std::Image!(2D, type = u32, sampled, arrayed);
 pub type Image2dArrayI = spirv_std::Image!(2D, type = i32, sampled, arrayed);
 
-// Sampled Cube arrayed
 pub type CubemapArray = spirv_std::Image!(cube, type = f32, sampled, arrayed);
 pub type CubemapArrayU = spirv_std::Image!(cube, type = u32, sampled, arrayed);
 pub type CubemapArrayI = spirv_std::Image!(cube, type = i32, sampled, arrayed);
 
-// Storage 1D array
 pub type StorageImage1dArray = spirv_std::image::Image!(1D, type = f32, storage, arrayed);
 pub type StorageImage1dArrayU = spirv_std::image::Image!(1D, type = u32, storage, arrayed);
 pub type StorageImage1dArrayI = spirv_std::image::Image!(1D, type = i32, storage, arrayed);
 
-// Storage 2D array
 pub type StorageImage2dArray = spirv_std::image::Image!(2D, type = f32, storage, arrayed);
 pub type StorageImage2dArrayU = spirv_std::image::Image!(2D, type = u32, storage, arrayed);
 pub type StorageImage2dArrayI = spirv_std::image::Image!(2D, type = i32, storage, arrayed);
@@ -340,7 +375,6 @@ image_getters! {
     fn get_sampled_1d_i(Image1dI),
     fn get_sampled_2d_i(Image2dI),
     fn get_sampled_3d_i(Image3dI),
-    // arrays
     fn get_sampled_1d_array_f(Image1dArray),
     fn get_sampled_1d_array_u(Image1dArrayU),
     fn get_sampled_1d_array_i(Image1dArrayI),
@@ -363,8 +397,6 @@ image_getters! {
     fn get_ro_1d_i(StorageImage1dI),
     fn get_ro_2d_i(StorageImage2dI),
     fn get_ro_3d_i(StorageImage3dI),
-
-    // array
     fn get_ro_1d_array_f(StorageImage1dArray),
     fn get_ro_1d_array_u(StorageImage1dArrayU),
     fn get_ro_1d_array_i(StorageImage1dArrayI),
@@ -384,7 +416,6 @@ image_getters! {
     fn get_rw_1d_i(StorageImage1dI),
     fn get_rw_2d_i(StorageImage2dI),
     fn get_rw_3d_i(StorageImage3dI),
-    // arrayed
     fn get_rw_1d_array_f(StorageImage1dArray),
     fn get_rw_1d_array_u(StorageImage1dArrayU),
     fn get_rw_1d_array_i(StorageImage1dArrayI),
@@ -393,7 +424,6 @@ image_getters! {
     fn get_rw_2d_array_i(StorageImage2dArrayI),
 }
 
-// Draw indirect command
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrawIndirectCommand {
@@ -401,4 +431,248 @@ pub struct DrawIndirectCommand {
     pub instance_count: u32,
     pub first_vertex: u32,
     pub first_instance: u32,
+}
+
+/// This is 1 BLAS instance in the tlas build
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlasInstance {
+    transform: [f32; 12],
+    custom_index_and_mask: u32,
+    sbt_offset_and_flags: u32,
+    blas: u64,
+}
+
+impl BlasInstance {
+    pub const fn new(transform: [f32; 12], custom_index: u32, mask: u8, sbt_offset: u8, flags: u8, blas_address: u64) -> Self {
+        Self {
+            transform,
+            custom_index_and_mask: (custom_index & 0x00FF_FFFF) | ((mask as u32) << 24),
+            sbt_offset_and_flags: ((sbt_offset as u32) & 0x00FF_FFFF) | ((flags as u32) << 24),
+            blas: blas_address,
+        }
+    }
+}
+
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlasId {
+    id: u32,
+}
+
+impl TlasId {
+    #[inline]
+    pub const fn new(id: u32) -> Self {
+        Self { id }
+    }
+
+    pub fn get_tlas(&self) -> AccelerationStructure {
+        #[cfg(target_arch = "spirv")]
+        {
+            let mut slot = core::mem::MaybeUninit::<&RuntimeArray<AccelerationStructure>>::uninit();
+            unsafe {
+                core::arch::asm!(
+                    "%var = OpVariable typeof*{slot} UniformConstant",
+                    "OpDecorate %var DescriptorSet {descriptor_set}",
+                    "OpDecorate %var Binding {binding}",
+                    "OpStore {slot} %var",
+                    descriptor_set = const DESCRIPTOR_SET,
+                    binding = const ACCELERATION_STRUCTURE_BINDING,
+                    slot = in(reg) slot.as_mut_ptr(),
+                );
+            }
+            let tlas = unsafe { slot.assume_init() };
+            unsafe { *tlas.index(self.id as usize) }
+        }
+        #[cfg(not(target_arch = "spirv"))]
+        {
+            let _ = self.id;
+            unimplemented!()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayQueryHit {
+    /// Distance along the ray of the hit
+    pub t: f32,
+    /// Barycentric coordinates of the hit inside the triangle
+    pub barycentrics: Vec2,
+    /// The 24 bit `TlasInstance::custom_index` of the hit instance
+    pub instance_custom_index: u32,
+    /// Index of the hit instance inside the TLAS
+    pub instance_id: u32,
+    /// Index of the geometry inside the hit BLAS
+    pub geometry_index: u32,
+    /// Index of the primitive (triangle) inside that geometry
+    pub primitive_index: u32,
+    /// `1` when the ray hit the front face of the triangle, `0` otherwise.
+    /// Needed for Option<_> Optimization
+    front_face: u32,
+}
+
+impl RayQueryHit {
+    #[inline]
+    pub fn is_front_face(&self) -> bool {
+        self.front_face != 0
+    }
+}
+
+/// A ray query initialized for one ray, ready to traverse. Thin typed wrapper
+/// over spirv-std's [`RayQuery`]; the free functions [`ray_closest`],
+/// [`ray_any`] and [`ray_visibility`] are complete traversals built on it.
+pub struct RayQueryTraversal<'a> {
+    query: &'a RayQuery,
+}
+
+impl<'a> RayQueryTraversal<'a> {
+    /// Initializes `query`
+    /// Same arguments as `spriv_std::ray_tracing::RayQuer::initialize`
+    #[inline]
+    pub fn new(tlas: &AccelerationStructure, ray_flags: RayFlags, cull_mask: u32, origin: Vec3, tmin: f32, direction: Vec3, tmax: f32) -> Self {
+        spirv_std::ray_query!(let mut query);
+        unsafe { query.initialize(tlas, ray_flags, cull_mask, origin, tmin, direction, tmax) };
+        Self { query }
+    }
+
+    #[inline]
+    pub fn query(&self) -> &RayQuery {
+        self.query
+    }
+
+    #[inline]
+    pub fn proceed(&self) -> bool {
+        unsafe { self.query.proceed() }
+    }
+
+    #[inline]
+    pub fn candidate(&self) -> CandidateIntersection {
+        unsafe { self.query.get_candidate_intersection_type() }
+    }
+
+    /// Commits the current candidate so it can become the closest hit.
+    /// Only valid for [`CandidateIntersection::Triangle`] candidates.
+    #[inline]
+    pub fn confirm(&self) {
+        unsafe { self.query.confirm_intersection() }
+    }
+
+    /// Stops the traversal; hits committed so far stay readable.
+    #[inline]
+    pub fn terminate(&self) {
+        unsafe { self.query.terminate() }
+    }
+
+    /// The committed hit, or `None` when nothing was hit.
+    #[inline]
+    pub fn closest_hit(&self) -> Option<RayQueryHit> {
+        unsafe {
+            if self.query.get_committed_intersection_type() == CommittedIntersection::None {
+                return None;
+            }
+            Some(RayQueryHit {
+                t: self.query.get_committed_intersection_t(),
+                barycentrics: self.query.get_committed_intersection_barycentrics(),
+                instance_custom_index: self.query.get_committed_intersection_instance_custom_index(),
+                instance_id: self.query.get_committed_intersection_instance_id(),
+                geometry_index: self.query.get_committed_intersection_geometry_index(),
+                primitive_index: self.query.get_committed_intersection_primitive_index(),
+                front_face: self.query.get_committed_intersection_front_face() as u32,
+            })
+        }
+    }
+
+    /// The candidate currently under consideration as a hit. Only valid for
+    /// triangle candidates and only between [`Self::proceed`] and a decision.
+    #[inline]
+    pub fn candidate_hit(&self) -> RayQueryHit {
+        unsafe {
+            RayQueryHit {
+                t: self.query.get_candidate_intersection_t(),
+                barycentrics: self.query.get_candidate_intersection_barycentrics(),
+                instance_custom_index: self.query.get_candidate_intersection_instance_custom_index(),
+                instance_id: self.query.get_candidate_intersection_instance_id(),
+                geometry_index: self.query.get_candidate_intersection_geometry_index(),
+                primitive_index: self.query.get_candidate_intersection_primitive_index(),
+                front_face: self.query.get_candidate_intersection_front_face() as u32,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn generate_intersection(&self, t: f32) {
+        #[cfg(target_arch = "spirv")]
+        unsafe {
+            core::arch::asm!(
+                "OpRayQueryGenerateIntersectionKHR {query} {t}",
+                query = in(reg) self.query,
+                t = in(reg) t,
+            );
+        }
+        #[cfg(not(target_arch = "spirv"))]
+        {
+            let _ = t;
+            unimplemented!()
+        }
+    }
+}
+
+#[inline]
+pub fn ray_closest(tlas: &AccelerationStructure, ray_flags: RayFlags, cull_mask: u32, origin: Vec3, tmin: f32, direction: Vec3, tmax: f32) -> Option<RayQueryHit> {
+    #[cfg(target_arch = "spirv")]
+    {
+        let traversal = RayQueryTraversal::new(tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
+        while traversal.proceed() {
+            if traversal.candidate() == CandidateIntersection::Triangle {
+                traversal.confirm();
+            }
+        }
+        traversal.closest_hit()
+    }
+    #[cfg(not(target_arch = "spirv"))]
+    {
+        let _ = (tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
+        unimplemented!()
+    }
+}
+
+#[inline]
+pub fn ray_any(tlas: &AccelerationStructure, ray_flags: RayFlags, cull_mask: u32, origin: Vec3, tmin: f32, direction: Vec3, tmax: f32) -> Option<RayQueryHit> {
+    #[cfg(target_arch = "spirv")]
+    {
+        let traversal = RayQueryTraversal::new(tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
+        while traversal.proceed() {
+            if traversal.candidate() == CandidateIntersection::Triangle {
+                traversal.confirm();
+                return traversal.closest_hit();
+            }
+        }
+        traversal.closest_hit()
+    }
+    #[cfg(not(target_arch = "spirv"))]
+    {
+        let _ = (tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
+        unimplemented!()
+    }
+}
+
+#[inline]
+pub fn ray_visibility(tlas: &AccelerationStructure, ray_flags: RayFlags, cull_mask: u32, origin: Vec3, tmin: f32, direction: Vec3, tmax: f32) -> bool {
+    #[cfg(target_arch = "spirv")]
+    {
+        let traversal = RayQueryTraversal::new(tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
+        while traversal.proceed() {
+            if traversal.candidate() == CandidateIntersection::Triangle {
+                traversal.confirm();
+                traversal.terminate();
+                return false;
+            }
+        }
+        traversal.closest_hit().is_none()
+    }
+    #[cfg(not(target_arch = "spirv"))]
+    {
+        let _ = (tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
+        unimplemented!()
+    }
 }

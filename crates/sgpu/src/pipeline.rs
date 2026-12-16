@@ -231,10 +231,18 @@ pub enum SpecializationConstant {
 }
 
 impl SpecializationConstant {
-    pub const fn u32(id: u32, value: u32) -> Self { Self::U32 { id, value } }
-    pub const fn i32(id: u32, value: i32) -> Self { Self::I32 { id, value } }
-    pub const fn f32(id: u32, value: f32) -> Self { Self::F32 { id, value } }
-    pub const fn bool(id: u32, value: bool) -> Self { Self::Bool { id, value } }
+    pub const fn u32(id: u32, value: u32) -> Self {
+        Self::U32 { id, value }
+    }
+    pub const fn i32(id: u32, value: i32) -> Self {
+        Self::I32 { id, value }
+    }
+    pub const fn f32(id: u32, value: f32) -> Self {
+        Self::F32 { id, value }
+    }
+    pub const fn bool(id: u32, value: bool) -> Self {
+        Self::Bool { id, value }
+    }
 }
 
 pub struct ShaderModule<'a> {

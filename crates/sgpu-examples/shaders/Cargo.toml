@@ -9,5 +9,11 @@ sgpu-shaders = { path = "../../sgpu-shaders" }
 spirv-std = "0.11.0"
 glam = { version = "0.34", default-features = false }
 
+[features]
+# Gates the ray query entry points. The default shader module must stay free
+# of `VK_KHR_ray_query`, so the build script compiles one module without this
+# feature and one with it.
+rayquery = []
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("spirv"))'] }

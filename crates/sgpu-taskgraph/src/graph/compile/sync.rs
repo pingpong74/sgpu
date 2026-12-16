@@ -32,6 +32,9 @@ pub(crate) struct Wait {
 pub(crate) struct SlotWait {
     pub(crate) queue: QueueType,
     pub(crate) stage: PipelineStage,
+    /// The resource is one object across frame slots: its last use was the
+    /// previous frame's, on whatever slot ran then.
+    pub(crate) shared: bool,
 }
 
 #[derive(Default, Debug)]
@@ -132,12 +135,16 @@ pub(crate) fn supported_stages(queue: usize) -> PipelineStage {
     }
 }
 
-fn push_slot_wait(slots: &mut Vec<SlotWait>, queue: QueueType, stage: PipelineStage) {
+fn push_slot_wait(slots: &mut Vec<SlotWait>, queue: QueueType, stage: PipelineStage, shared: bool) {
     match slots.iter_mut().find(|slot| slot.queue == queue) {
-        Some(existing) => existing.stage |= stage,
+        Some(existing) => {
+            existing.stage |= stage;
+            existing.shared |= shared;
+        }
         None => slots.push(SlotWait {
             queue,
             stage,
+            shared,
         }),
     }
 }
@@ -192,7 +199,7 @@ fn derive(timelines: &[Timeline], wave_count: usize) -> Result<Vec<[Option<CellS
             // accesses made on their own queue
             for dst_queue in dst.queues() {
                 for src_queue in src.queues().filter(|&queue| queue != dst_queue) {
-                    add_wait(&mut cells, src, src_queue, dst.first(dst_queue), previous.frame, dst.stage_on(dst_queue));
+                    add_wait(&mut cells, src, src_queue, dst.first(dst_queue), previous.frame, dst.stage_on(dst_queue), timeline.shared);
                 }
             }
 
@@ -233,7 +240,7 @@ fn derive(timelines: &[Timeline], wave_count: usize) -> Result<Vec<[Option<CellS
                             // barrier waits on, or the barrier wouldn't be ordered after it.
                             for &src_queue in &other_queues {
                                 let stage = stages(&access_types(&src.accesses, range, |queue| queue == src_queue));
-                                add_wait(&mut cells, src, src_queue, anchor, previous.frame, stage);
+                                add_wait(&mut cells, src, src_queue, anchor, previous.frame, stage, false);
                             }
                             Some([local, other].concat())
                         } else {
@@ -291,7 +298,7 @@ fn derive(timelines: &[Timeline], wave_count: usize) -> Result<Vec<[Option<CellS
                         }
                     }
                 }
-                Resource::Buffer(_) => {
+                Resource::Buffer(_) | Resource::Tlas(_) | Resource::Blas(_) => {
                     for dst_queue in dst.queues() {
                         let previous_accesses = access_types(&src.accesses, None, |queue| queue == dst_queue);
                         if previous_accesses.is_empty() {
@@ -302,7 +309,11 @@ fn derive(timelines: &[Timeline], wave_count: usize) -> Result<Vec<[Option<CellS
                         let dst_batch = dst.first(dst_queue);
                         let cell = cells[dst_batch.batch][dst_batch.queue].get_or_insert_with(CellSync::default);
                         cell.before_barriers.add_global(&previous_accesses, &next);
-                        if previous.frame == Frame::Current {
+                        // A fresh frame slot records only the first-frame
+                        // barriers, so a shared resource's cross-frame
+                        // barrier has to be in both: the object it names
+                        // was used last frame, whatever slot ran then.
+                        if previous.frame == Frame::Current || timeline.shared {
                             cell.first_frame_barriers.add_global(&previous_accesses, &next);
                         }
                     }
@@ -315,10 +326,10 @@ fn derive(timelines: &[Timeline], wave_count: usize) -> Result<Vec<[Option<CellS
 }
 
 /// Makes `dst` wait for the last use of `src` on `src_queue`
-fn add_wait(cells: &mut [[Option<CellSync>; 3]], src: &AccessGroup, src_queue: usize, dst: BatchIndex, frame: Frame, stage: PipelineStage) {
+fn add_wait(cells: &mut [[Option<CellSync>; 3]], src: &AccessGroup, src_queue: usize, dst: BatchIndex, frame: Frame, stage: PipelineStage, shared: bool) {
     match frame {
         Frame::Current => add_pending_wait(cells, src.last(src_queue), dst, stage),
-        Frame::Previous => push_slot_wait(&mut cells[dst.batch][dst.queue].get_or_insert_with(CellSync::default).previous_waits, QUEUES[src_queue], stage),
+        Frame::Previous => push_slot_wait(&mut cells[dst.batch][dst.queue].get_or_insert_with(CellSync::default).previous_waits, QUEUES[src_queue], stage, shared),
     }
 }
 
@@ -425,7 +436,7 @@ fn attach_sync(submits: &mut [Vec<SubmitBatch>; 3], submit_of: &[[Option<usize>;
     submits[queue][index].acquire |= acquire;
     submits[queue][index].terminal |= terminal;
     for slot in previous_waits {
-        push_slot_wait(&mut submits[queue][index].previous_waits, slot.queue, slot.stage);
+        push_slot_wait(&mut submits[queue][index].previous_waits, slot.queue, slot.stage, slot.shared);
     }
 
     let target = SubmitId {

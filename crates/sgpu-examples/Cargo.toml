@@ -26,3 +26,7 @@ path = "src/cube.rs"
 [[bin]]
 name = "renderer"
 path = "src/renderer.rs"
+
+[[bin]]
+name = "rayquery"
+path = "src/rayquery.rs"

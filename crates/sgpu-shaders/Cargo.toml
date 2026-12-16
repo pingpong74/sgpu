@@ -11,6 +11,11 @@ categories = ["graphics", "rendering"]
 
 [dependencies]
 spirv-std = "0.11.0"
+# Direct glam rather than `spirv_std::glam`: this is the version spirv-std's
+# default `glam_0_34` feature resolves to, so these types are the same `glam`
+# instance user shader crates depend on (the workspace's 0.33 is a different
+# instance and must not be used here).
+glam = { version = "0.34", default-features = false }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("spirv"))'] }

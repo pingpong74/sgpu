@@ -26,7 +26,9 @@ impl QueueFamilyIndices {
         families
     }
 
-    fn is_complete(&self) -> bool { self.graphics.is_some() && self.compute.is_some() && self.transfer.is_some() }
+    fn is_complete(&self) -> bool {
+        self.graphics.is_some() && self.compute.is_some() && self.transfer.is_some()
+    }
 }
 
 pub(crate) struct PhysicalDevice {

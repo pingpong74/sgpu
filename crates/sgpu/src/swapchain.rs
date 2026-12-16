@@ -23,13 +23,19 @@ pub struct AcquiredImage {
 
 impl AcquiredImage {
     #[inline]
-    pub fn image(&self) -> Image { self.image }
+    pub fn image(&self) -> Image {
+        self.image
+    }
 
     #[inline]
-    pub fn frame_index(&self) -> usize { self.slot }
+    pub fn frame_index(&self) -> usize {
+        self.slot
+    }
 
     #[inline]
-    pub fn frames_in_flight(&self) -> usize { self.slot_count }
+    pub fn frames_in_flight(&self) -> usize {
+        self.slot_count
+    }
 }
 
 pub struct Swapchain {
@@ -54,15 +60,25 @@ impl Swapchain {
         self.inner = new;
     }
 
-    pub fn extent(&self) -> (u32, u32) { (self.inner.extent.width, self.inner.extent.height) }
+    pub fn extent(&self) -> (u32, u32) {
+        (self.inner.extent.width, self.inner.extent.height)
+    }
 
-    pub fn format(&self) -> Format { self.inner.actual_format }
+    pub fn format(&self) -> Format {
+        self.inner.actual_format
+    }
 
-    pub fn acquire_image(&mut self) -> AcquiredImage { self.inner.acquire_image() }
+    pub fn acquire_image(&mut self) -> AcquiredImage {
+        self.inner.acquire_image()
+    }
 
-    pub fn frame_count(&self) -> usize { self.inner.actual_image_count }
+    pub fn frame_count(&self) -> usize {
+        self.inner.actual_image_count
+    }
 
-    pub fn present(&mut self, accquired_image: &AcquiredImage, counter: Counter) { self.inner.present(accquired_image, counter); }
+    pub fn present(&mut self, accquired_image: &AcquiredImage, counter: Counter) {
+        self.inner.present(accquired_image, counter);
+    }
 }
 
 impl Drop for Swapchain {

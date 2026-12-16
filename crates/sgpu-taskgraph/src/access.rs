@@ -9,6 +9,9 @@ pub trait ImageAccess: Access {}
 pub trait BufferAccess: Access {}
 pub trait StorageImageAccess: ImageAccess {}
 pub trait SampledImageAccess: ImageAccess {}
+/// An access to an acceleration structure itself (not to the storage buffer
+/// behind it): a build reading or writing a `Blas`/`Tlas`.
+pub trait AsAccess: Access {}
 
 ///   declared as: type name = AccessType, Read/Write
 ///   storage =  shader storage on image, buffer and storage image (read/write)
@@ -106,6 +109,31 @@ marker! {
 
 marker! {
     buffer IndirectRead = IndirectBuffer
+}
+
+marker! {
+    buffer AccelerationStructureBuildInputRead = AccelerationStructureBuildInputRead
+}
+
+marker! {
+    /// Acceleration structure storage a build writes its result into.
+    AccelerationStructureBuildWrite: AccelerationStructureBuildWrite, Write, BufferAccess, AsAccess
+}
+
+marker! {
+    /// A build reading the acceleration structure it refits (`BlasBuild::Update` / `TlasBuild::Update`).
+    AccelerationStructureBuildRead: AccelerationStructureBuildRead, Read, AsAccess
+}
+
+marker! {
+    /// A build reading *and* writing an acceleration structure — and the
+    /// scratch buffer it writes through.
+    AccelerationStructureBuildReadWrite: AccelerationStructureBuildReadWrite, Write, AsAccess, BufferAccess
+}
+
+marker! {
+    /// Acceleration structure a compute shader traverses out of.
+    ComputeShaderAccelerationStructureRead: ComputeShaderAccelerationStructureRead, Read, AsAccess
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

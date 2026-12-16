@@ -230,7 +230,7 @@ impl Application for App {
             depth_stencil: DepthStencilState::DISABLED,
             blend_mode: BlendMode::Opaque,
             outputs: PipelineOutputs {
-                color: &[Format::Rgba16Float],
+                color: &[swapchain.format()],
                 depth: None,
                 stencil: None,
             },
@@ -342,4 +342,6 @@ impl Drop for App {
     }
 }
 
-fn main() { run::<App>(); }
+fn main() {
+    run::<App>();
+}

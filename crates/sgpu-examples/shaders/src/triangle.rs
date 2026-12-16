@@ -28,4 +28,6 @@ pub fn triangle_vs(#[spirv(vertex_index)] vertex_id: u32, #[spirv(spec_constant(
 }
 
 #[spirv(fragment)]
-pub fn triangle_fs(in_color: Vec3, output: &mut Vec4) { *output = vec4(in_color.x, in_color.y, in_color.z, 1.0); }
+pub fn triangle_fs(in_color: Vec3, output: &mut Vec4) {
+    *output = vec4(in_color.x, in_color.y, in_color.z, 1.0);
+}

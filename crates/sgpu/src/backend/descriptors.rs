@@ -1,5 +1,6 @@
 use super::device::Device;
 use ash::vk;
+use sgpu_shaders::ACCELERATION_STRUCTURE_BINDING;
 
 pub const BINDLESS_SET: u32 = 0;
 pub const SAMPLED_IMAGE_BINDING: u32 = 0;
@@ -12,6 +13,7 @@ pub const BINDLESS_MAX_SAMPLERS: u32 = 16384;
 pub const BINDLESS_MAX_STORAGE: u32 = 16384;
 pub const BINDLESS_MAX_BUFFERS: u32 = 65536;
 pub const BINDLESS_MAX_SAMPLER_OBJECTS: u32 = 16384;
+pub const BINDLESS_MAX_ACCELERATION_STRUCTURE_OBJECTS: u32 = 1024; // change?
 
 pub(crate) struct BindlessDescriptorSet {
     pub(crate) layout: vk::DescriptorSetLayout,
@@ -22,25 +24,16 @@ pub(crate) struct BindlessDescriptorSet {
 
 impl BindlessDescriptorSet {
     pub(crate) fn new(device: &Device) -> BindlessDescriptorSet {
-        let flags = [
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
-            vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
-        ];
+        let mut flags = vec![vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND; 4];
 
-        let mut binding_flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
-
-        let bindings = [
+        let mut bindings = vec![
             vk::DescriptorSetLayoutBinding::default().binding(SAMPLED_IMAGE_BINDING).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(BINDLESS_MAX_SAMPLERS).stage_flags(vk::ShaderStageFlags::ALL),
             vk::DescriptorSetLayoutBinding::default().binding(STORAGE_IMAGE_BINDING).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(BINDLESS_MAX_STORAGE).stage_flags(vk::ShaderStageFlags::ALL),
             vk::DescriptorSetLayoutBinding::default().binding(BINDLESS_BUFFER_BINDING).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(BINDLESS_MAX_BUFFERS).stage_flags(vk::ShaderStageFlags::ALL),
             vk::DescriptorSetLayoutBinding::default().binding(SAMPLER_BINDING).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(BINDLESS_MAX_SAMPLER_OBJECTS).stage_flags(vk::ShaderStageFlags::ALL),
         ];
 
-        let layout = unsafe { device.handle.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings).flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL).push_next(&mut binding_flags), None).expect("bindless layout creation failed") };
-
-        let pool_sizes = [
+        let mut pool_sizes = vec![
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
                 descriptor_count: BINDLESS_MAX_SAMPLERS,
@@ -58,6 +51,19 @@ impl BindlessDescriptorSet {
                 descriptor_count: BINDLESS_MAX_SAMPLER_OBJECTS,
             },
         ];
+
+        if device.acceleration_structure_funcs.is_some() {
+            flags.push(vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND);
+            bindings.push(vk::DescriptorSetLayoutBinding::default().binding(ACCELERATION_STRUCTURE_BINDING).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(BINDLESS_MAX_ACCELERATION_STRUCTURE_OBJECTS).stage_flags(vk::ShaderStageFlags::ALL));
+            pool_sizes.push(vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+                descriptor_count: BINDLESS_MAX_ACCELERATION_STRUCTURE_OBJECTS,
+            });
+        }
+
+        let mut binding_flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+
+        let layout = unsafe { device.handle.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings).flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL).push_next(&mut binding_flags), None).expect("bindless layout creation failed") };
 
         let pool = unsafe { device.handle.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().pool_sizes(&pool_sizes).max_sets(1).flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND), None).expect("bindless pool creation failed") };
 
@@ -137,6 +143,17 @@ impl BindlessDescriptorSet {
         ];
 
         let write_info = [vk::WriteDescriptorSet::default().image_info(&sampler_info).dst_set(self.set).dst_binding(STORAGE_IMAGE_BINDING).dst_array_element(index).descriptor_count(1).descriptor_type(vk::DescriptorType::STORAGE_IMAGE)];
+
+        unsafe {
+            device.handle.update_descriptor_sets(&write_info, &[]);
+        }
+    }
+
+    pub(crate) fn write_acceleration_structure(&self, device: &Device, acceleration_structure: vk::AccelerationStructureKHR, index: u32) {
+        let ac_struct = [acceleration_structure];
+        let mut as_info = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&ac_struct);
+
+        let write_info = [vk::WriteDescriptorSet::default().push_next(&mut as_info).dst_set(self.set).dst_binding(ACCELERATION_STRUCTURE_BINDING).dst_array_element(index).descriptor_count(1).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)];
 
         unsafe {
             device.handle.update_descriptor_sets(&write_info, &[]);

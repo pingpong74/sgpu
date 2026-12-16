@@ -6,4 +6,4 @@ mod resource;
 pub use graph::compile::{GraphError, Resource};
 pub use graph::{ExternalWait, FrameTimings, NodeTiming, TaskGraph};
 pub use node::{ExecutionContext, Node, NodeWriter};
-pub use resource::{PassBuffer, PassBufferId, PassImageId, PassImageView};
+pub use resource::{PassBlas, PassBlasId, PassBuffer, PassBufferId, PassImageId, PassImageView, PassTlas, PassTlasId};

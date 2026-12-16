@@ -4,7 +4,7 @@ use slotmap::{DefaultKey, Key};
 
 use crate::commands::QueueType;
 
-pub use sgpu_shaders::{BufferId, Read, SampledImageId, SamplerId, StorageImageId, Usage, Write};
+pub use sgpu_shaders::{BufferId, Read, SampledImageId, SamplerId, StorageImageId, TlasId, Usage, Write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Extent3D {
@@ -141,12 +141,16 @@ bitflags::bitflags! {
         const INDIRECT = vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw();
         const TRANSFER_SRC = vk::BufferUsageFlags::TRANSFER_SRC.as_raw();
         const TRANSFER_DST = vk::BufferUsageFlags::TRANSFER_DST.as_raw();
+        const ACCELERATION_STRUCTURE_BUILD_INPUT = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR.as_raw();
+        const ACCELERATION_STRUCTURE_STORAGE = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR.as_raw();
     }
 }
 
 impl BufferUsage {
     #[inline]
-    pub const fn to_vk(self) -> vk::BufferUsageFlags { vk::BufferUsageFlags::from_raw(self.bits()) }
+    pub const fn to_vk(self) -> vk::BufferUsageFlags {
+        vk::BufferUsageFlags::from_raw(self.bits())
+    }
 }
 
 /// Buffer descriptions, create mapped works only for perfer host memory type
@@ -198,7 +202,9 @@ bitflags::bitflags! {
 
 impl ImageUsage {
     #[inline]
-    pub const fn to_vk(self) -> vk::ImageUsageFlags { vk::ImageUsageFlags::from_raw(self.bits()) }
+    pub const fn to_vk(self) -> vk::ImageUsageFlags {
+        vk::ImageUsageFlags::from_raw(self.bits())
+    }
 }
 
 bitflags::bitflags! {
@@ -222,7 +228,9 @@ bitflags::bitflags! {
 
 impl ImageCreateFlags {
     #[inline]
-    pub const fn to_vk(self) -> vk::ImageCreateFlags { vk::ImageCreateFlags::from_raw(self.bits()) }
+    pub const fn to_vk(self) -> vk::ImageCreateFlags {
+        vk::ImageCreateFlags::from_raw(self.bits())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,7 +303,9 @@ impl Format {
         }
     }
 
-    pub const fn is_srgb(self) -> bool { matches!(self, Self::Rgba8Srgb | Self::Bgra8Srgb) }
+    pub const fn is_srgb(self) -> bool {
+        matches!(self, Self::Rgba8Srgb | Self::Bgra8Srgb)
+    }
 }
 
 #[repr(u32)]
@@ -548,28 +558,34 @@ impl Default for SamplerDescription {
 }
 
 /// A vulkan Buffer
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Buffer {
     pub(crate) raw: vk::Buffer,
     pub(crate) id: DefaultKey,
+    pub(crate) device_address: u64,
+    pub(crate) size: u64,
 }
 
 impl Buffer {
-    pub fn descriptor_index<U: Usage>(&self) -> BufferId<U> { BufferId::new(self.id.data().as_ffi() as u32) }
+    pub fn descriptor_index<U: Usage>(&self) -> BufferId<U> {
+        BufferId::new(self.id.data().as_ffi() as u32)
+    }
 }
 
 /// A vulkan Sampler, bound into the bindless sampler array on creation
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Sampler {
     pub(crate) raw: vk::Sampler,
     pub(crate) id: DefaultKey,
 }
 
 impl Sampler {
-    pub fn descriptor_index(&self) -> SamplerId { SamplerId::new(self.id.data().as_ffi() as u32) }
+    pub fn descriptor_index(&self) -> SamplerId {
+        SamplerId::new(self.id.data().as_ffi() as u32)
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Default, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Image {
     pub(crate) raw: vk::Image,
     pub(crate) default_view: ImageView,
@@ -583,19 +599,25 @@ impl Image {
         ctx.create_image_view(image_view_desc, *self)
     }
 
-    pub fn default_view(&self) -> ImageView { self.default_view }
+    pub fn default_view(&self) -> ImageView {
+        self.default_view
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Default, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct ImageView {
     pub(crate) raw: vk::ImageView,
     pub(crate) id: DefaultKey,
 }
 
 impl ImageView {
-    pub fn sampled_id(&self) -> SampledImageId { SampledImageId::new(self.id.data().as_ffi() as u32) }
+    pub fn sampled_id(&self) -> SampledImageId {
+        SampledImageId::new(self.id.data().as_ffi() as u32)
+    }
 
-    pub fn storage_id<U: Usage>(&self) -> StorageImageId<U> { StorageImageId::new(self.id.data().as_ffi() as u32) }
+    pub fn storage_id<U: Usage>(&self) -> StorageImageId<U> {
+        StorageImageId::new(self.id.data().as_ffi() as u32)
+    }
 }
 
 /// A region for buffer-to-image or image-to-buffer copy operations.
@@ -709,5 +731,481 @@ impl Counter {
 
         let queue = QueueType::QUEUE_TYPES[queue_raw];
         (queue, value)
+    }
+}
+
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct AccelerationStructureFlags: u32 {
+        const PREFER_FAST_TRACE = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE.as_raw();
+        const PREFER_FAST_BUILD = vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD.as_raw();
+        const ALLOW_UPDATE      = vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE.as_raw();
+        const ALLOW_COMPACTION  = vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION.as_raw();
+        const LOW_MEMORY        = vk::BuildAccelerationStructureFlagsKHR::LOW_MEMORY.as_raw();
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct GeometryFlags: u32 {
+        const OPAQUE                          = vk::GeometryFlagsKHR::OPAQUE.as_raw();
+        const NO_DUPLICATE_ANY_HIT_INVOCATION = vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION.as_raw();
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct InstanceFlags: u8 {
+        const TRIANGLE_FACING_CULL_DISABLE = vk::GeometryInstanceFlagsKHR::TRIANGLE_FACING_CULL_DISABLE.as_raw() as u8;
+        const TRIANGLE_FLIP_FACING         = vk::GeometryInstanceFlagsKHR::TRIANGLE_FLIP_FACING.as_raw() as u8;
+        const FORCE_OPAQUE                 = vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE.as_raw() as u8;
+        const FORCE_NO_OPAQUE              = vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE.as_raw() as u8;
+    }
+}
+
+impl AccelerationStructureFlags {
+    #[inline]
+    pub(crate) const fn to_vk(self) -> vk::BuildAccelerationStructureFlagsKHR {
+        vk::BuildAccelerationStructureFlagsKHR::from_raw(self.bits())
+    }
+}
+
+impl GeometryFlags {
+    #[inline]
+    pub(crate) const fn to_vk(self) -> vk::GeometryFlagsKHR {
+        vk::GeometryFlagsKHR::from_raw(self.bits())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexType {
+    Uint16,
+    Uint32,
+}
+
+impl IndexType {
+    #[inline]
+    pub(crate) const fn to_vk(self) -> vk::IndexType {
+        match self {
+            Self::Uint16 => vk::IndexType::UINT16,
+            Self::Uint32 => vk::IndexType::UINT32,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlasBuild {
+    Build(Blas),
+    Update {
+        src: Blas,
+        dst: Blas,
+    },
+}
+
+impl BlasBuild {
+    pub(crate) const fn dst(self) -> Blas {
+        match self {
+            Self::Build(blas) => blas,
+            Self::Update { dst, .. } => dst,
+        }
+    }
+
+    pub(crate) const fn src(self) -> Option<Blas> {
+        match self {
+            Self::Build(_) => None,
+            Self::Update { src, .. } => Some(src),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn to_vk(self) -> vk::BuildAccelerationStructureModeKHR {
+        match self {
+            Self::Build(_) => vk::BuildAccelerationStructureModeKHR::BUILD,
+            Self::Update { .. } => vk::BuildAccelerationStructureModeKHR::UPDATE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlasBuild {
+    Build(Tlas),
+    Update {
+        src: Tlas,
+        dst: Tlas,
+    },
+}
+
+impl TlasBuild {
+    pub(crate) const fn dst(self) -> Tlas {
+        match self {
+            Self::Build(tlas) => tlas,
+            Self::Update { dst, .. } => dst,
+        }
+    }
+
+    pub(crate) const fn src(self) -> Option<Tlas> {
+        match self {
+            Self::Build(_) => None,
+            Self::Update { src, .. } => Some(src),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn to_vk(self) -> vk::BuildAccelerationStructureModeKHR {
+        match self {
+            Self::Build(_) => vk::BuildAccelerationStructureModeKHR::BUILD,
+            Self::Update { .. } => vk::BuildAccelerationStructureModeKHR::UPDATE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Blas {
+    pub(crate) raw: vk::AccelerationStructureKHR,
+    pub(crate) device_address: u64,
+    pub(crate) id: DefaultKey,
+}
+
+impl Blas {
+    pub fn device_address(&self) -> u64 {
+        self.device_address
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tlas {
+    pub(crate) raw: vk::AccelerationStructureKHR,
+    pub(crate) device_address: u64,
+    pub(crate) id: DefaultKey,
+}
+
+impl Tlas {
+    pub fn device_address(&self) -> u64 {
+        self.device_address
+    }
+
+    pub fn descriptor_index(&self) -> TlasId {
+        TlasId::new(self.id.data().as_ffi() as u32)
+    }
+}
+
+// updates to use the enums provided above.
+#[derive(Clone, Copy)]
+pub enum BlasGeometry {
+    Triangles {
+        vertex_buffer: Buffer,
+        vertex_buffer_offset: u64,
+        vertex_format: Format,
+        vertex_stride: u32,
+        vertex_count: u32,
+        index_buffer: Option<(Buffer, u64)>,
+        index_type: IndexType,
+        primitive_count: u32,
+        transform: Option<(Buffer, u64)>,
+        flags: GeometryFlags,
+    },
+    Aabbs {
+        buffer: Buffer,
+        buffer_offset: u64,
+        stride: u32,
+        primitive_count: u32,
+        flags: GeometryFlags,
+    },
+}
+
+impl BlasGeometry {
+    pub(crate) fn to_type(&self) -> BlasGeometryType {
+        match *self {
+            Self::Aabbs {
+                stride,
+                primitive_count,
+                flags,
+                ..
+            } => BlasGeometryType::Aabbs {
+                stride,
+                primitive_count,
+                flags,
+            },
+            Self::Triangles {
+                vertex_format,
+                vertex_stride,
+                vertex_count,
+                index_type,
+                primitive_count,
+                flags,
+                ..
+            } => BlasGeometryType::Triangles {
+                vertex_format,
+                vertex_stride,
+                max_vertex: vertex_count.saturating_sub(1),
+                index_type,
+                primitive_count,
+                flags,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct BlasDescription<'a> {
+    pub geometries: &'a [BlasGeometry],
+    pub flags: AccelerationStructureFlags,
+    /// Buffer where BLAS is stored
+    pub buffer: Buffer,
+    /// Byte offset of that region inside buffer.
+    pub offset: u64,
+}
+
+impl<'a> Default for BlasDescription<'a> {
+    fn default() -> Self {
+        Self {
+            geometries: &[],
+            flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
+            buffer: Buffer::default(),
+            offset: 0,
+        }
+    }
+}
+
+pub const BLAS_INSTANCE_SIZE: u64 = 64;
+
+/// One instance of Blas in Tlas
+#[derive(Clone, Copy, PartialEq)]
+pub struct BlasInstance {
+    pub transform: [f32; 12],
+    pub custom_index: u32,
+    pub mask: u8,
+    pub sbt_offset: u32,
+    pub flags: InstanceFlags,
+    pub blas: Blas,
+}
+
+impl BlasInstance {
+    pub fn new(blas: Blas) -> Self {
+        Self {
+            transform: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            ],
+            custom_index: 0,
+            mask: 0xFF,
+            sbt_offset: 0,
+            flags: InstanceFlags::empty(),
+            blas,
+        }
+    }
+
+    /// Get the exact vulkan struct for BlasInstance. This must be copied into the instance buffer
+    pub fn bytes(&self) -> [u8; 64] {
+        let mut out = [0; 64];
+        for (i, value) in self.transform.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+
+        out[48..52].copy_from_slice(&((self.custom_index & 0x00FF_FFFF) | ((self.mask as u32) << 24)).to_ne_bytes());
+        out[52..56].copy_from_slice(&((self.sbt_offset & 0x00FF_FFFF) | ((self.flags.bits() as u32) << 24)).to_ne_bytes());
+        out[56..64].copy_from_slice(&self.blas.device_address().to_ne_bytes());
+
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct TlasDescription {
+    /// The number instances the TLAS can support
+    pub max_instances: u32,
+    pub flags: AccelerationStructureFlags,
+    /// Buffer where TLAS is stored
+    pub buffer: Buffer,
+    /// Byte offset of that region inside buffer.
+    pub offset: u64,
+}
+
+impl Default for TlasDescription {
+    fn default() -> Self {
+        Self {
+            max_instances: 0,
+            flags: AccelerationStructureFlags::PREFER_FAST_TRACE,
+            buffer: Buffer::default(),
+            offset: 0,
+        }
+    }
+}
+
+pub enum BlasGeometryType {
+    Aabbs {
+        stride: u32,
+        primitive_count: u32,
+        flags: GeometryFlags,
+    },
+    Triangles {
+        vertex_format: Format,
+        vertex_stride: u32,
+        max_vertex: u32,
+        index_type: IndexType,
+        primitive_count: u32,
+        flags: GeometryFlags,
+    },
+}
+
+pub struct BlasBuildSizesDescription<'a> {
+    pub geometries: &'a [BlasGeometryType],
+    pub flags: AccelerationStructureFlags,
+}
+
+pub struct TlasBuildSizesDescription {
+    pub max_instances: u32,
+    pub flags: AccelerationStructureFlags,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AccelerationStructureBuildSizes {
+    pub as_size: u64,
+    pub scratch_size: u64,
+    pub update_scratch_size: u64,
+}
+
+impl AccelerationStructureBuildSizes {
+    pub(crate) fn from_vk(sizes: vk::AccelerationStructureBuildSizesInfoKHR, scratch_alignment: u64) -> Self {
+        Self {
+            as_size: sizes.acceleration_structure_size,
+            scratch_size: if sizes.build_scratch_size > 0 {
+                sizes.build_scratch_size + scratch_alignment - 1
+            } else {
+                0
+            },
+            update_scratch_size: if sizes.update_scratch_size > 0 {
+                sizes.update_scratch_size + scratch_alignment - 1
+            } else {
+                0
+            },
+        }
+    }
+}
+
+// to vk implementations for stuff
+
+pub(crate) struct BlasGeometryVk<'a> {
+    pub(crate) geometries: Vec<vk::AccelerationStructureGeometryKHR<'a>>,
+    pub(crate) ranges: Vec<vk::AccelerationStructureBuildRangeInfoKHR>,
+}
+
+pub(crate) fn blas_geometry_vk(geometries: &[BlasGeometry]) -> BlasGeometryVk<'_> {
+    let mut geometries_vk = Vec::with_capacity(geometries.len());
+    let mut ranges = Vec::with_capacity(geometries.len());
+    let mut primitive_counts = Vec::with_capacity(geometries.len());
+
+    for geometry in geometries {
+        let (geometry_vk, range, primitive_count) = match *geometry {
+            BlasGeometry::Triangles {
+                vertex_buffer,
+                vertex_buffer_offset,
+                vertex_format,
+                vertex_stride,
+                vertex_count,
+                index_buffer,
+                index_type,
+                primitive_count,
+                transform,
+                flags,
+            } => {
+                let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+                    .vertex_format(vertex_format.to_vk())
+                    .vertex_data(vk::DeviceOrHostAddressConstKHR {
+                        device_address: vertex_buffer.device_address + vertex_buffer_offset,
+                    })
+                    .vertex_stride(vertex_stride as u64)
+                    .max_vertex(vertex_count.saturating_sub(1))
+                    .index_type(index_type.to_vk())
+                    .index_data(
+                        index_buffer
+                            .map(|buffer| vk::DeviceOrHostAddressConstKHR {
+                                device_address: buffer.0.device_address + buffer.1,
+                            })
+                            .unwrap_or_default(),
+                    )
+                    .transform_data(match transform {
+                        Some((buffer, offset)) => vk::DeviceOrHostAddressConstKHR {
+                            device_address: buffer.device_address + offset,
+                        },
+                        None => vk::DeviceOrHostAddressConstKHR::default(),
+                    });
+
+                let geometry = vk::AccelerationStructureGeometryKHR::default().geometry_type(vk::GeometryTypeKHR::TRIANGLES).geometry(vk::AccelerationStructureGeometryDataKHR { triangles }).flags(flags.to_vk());
+
+                (geometry, vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(primitive_count), primitive_count)
+            }
+            BlasGeometry::Aabbs {
+                buffer,
+                buffer_offset,
+                stride,
+                primitive_count,
+                flags,
+            } => {
+                let aabbs = vk::AccelerationStructureGeometryAabbsDataKHR::default()
+                    .data(vk::DeviceOrHostAddressConstKHR {
+                        device_address: buffer.device_address + buffer_offset,
+                    })
+                    .stride(stride as u64);
+
+                let geometry = vk::AccelerationStructureGeometryKHR::default().geometry_type(vk::GeometryTypeKHR::AABBS).geometry(vk::AccelerationStructureGeometryDataKHR { aabbs }).flags(flags.to_vk());
+
+                (geometry, vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(primitive_count), primitive_count)
+            }
+        };
+
+        geometries_vk.push(geometry_vk);
+        ranges.push(range);
+        primitive_counts.push(primitive_count);
+    }
+
+    BlasGeometryVk {
+        geometries: geometries_vk,
+        ranges,
+    }
+}
+
+impl<'a> BlasBuildSizesDescription<'a> {
+    pub(crate) fn to_vk(&'a self) -> (Vec<vk::AccelerationStructureGeometryKHR<'a>>, Vec<u32>) {
+        let geometries: Vec<vk::AccelerationStructureGeometryKHR> = self
+            .geometries
+            .iter()
+            .map(|geometry| match *geometry {
+                BlasGeometryType::Aabbs {
+                    stride,
+                    flags,
+                    ..
+                } => {
+                    let aabbs = vk::AccelerationStructureGeometryAabbsDataKHR::default().stride(stride as u64);
+
+                    vk::AccelerationStructureGeometryKHR::default().geometry_type(vk::GeometryTypeKHR::AABBS).geometry(vk::AccelerationStructureGeometryDataKHR { aabbs }).flags(flags.to_vk())
+                }
+
+                BlasGeometryType::Triangles {
+                    vertex_format,
+                    vertex_stride,
+                    max_vertex,
+                    index_type,
+                    flags,
+                    ..
+                } => {
+                    let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default().vertex_format(vertex_format.to_vk()).vertex_stride(vertex_stride as u64).max_vertex(max_vertex).index_type(index_type.to_vk());
+
+                    vk::AccelerationStructureGeometryKHR::default().geometry_type(vk::GeometryTypeKHR::TRIANGLES).geometry(vk::AccelerationStructureGeometryDataKHR { triangles }).flags(flags.to_vk())
+                }
+            })
+            .collect();
+
+        let primitive_counts: Vec<u32> = self
+            .geometries
+            .iter()
+            .map(|geometry| match geometry {
+                BlasGeometryType::Aabbs {
+                    primitive_count,
+                    ..
+                }
+                | BlasGeometryType::Triangles {
+                    primitive_count,
+                    ..
+                } => *primitive_count,
+            })
+            .collect();
+
+        (geometries, primitive_counts)
     }
 }

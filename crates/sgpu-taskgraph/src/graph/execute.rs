@@ -37,7 +37,11 @@ struct FrameCtx<'a, D> {
     data: &'a D,
     curr: usize,
     frame_fresh: bool,
-    previous_frame_counters: [Option<Counter>; 3],
+    /// The counters of this slot's own last run.
+    ring: [Option<Counter>; 3],
+    /// The counters of the previous frame, whatever slot it ran on. A
+    /// resource shared across slots was last used there.
+    seeded: [Option<Counter>; 3],
     timing: Option<&'a QueryPool>,
     external_wait: &'a [ExternalWait],
 }
@@ -97,7 +101,8 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
                 data,
                 curr,
                 frame_fresh: slot_fresh,
-                previous_frame_counters: ring,
+                ring,
+                seeded,
                 timing,
                 external_wait,
             };
@@ -167,7 +172,14 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
             waits.push((counter, wait.stage));
         }
         for slot in &submit.previous_waits {
-            if let Some(counter) = ctx.previous_frame_counters[slot.queue as usize] {
+            // A slot-local resource was last used when this slot last ran; a
+            // shared one was used by the previous frame, on its own slot.
+            let counters = if slot.shared {
+                ctx.seeded
+            } else {
+                ctx.ring
+            };
+            if let Some(counter) = counters[slot.queue as usize] {
                 waits.push((counter, slot.stage));
             }
         }

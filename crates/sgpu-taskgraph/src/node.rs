@@ -1,8 +1,8 @@
-use sgpu::{AccessType, Buffer, BufferId, CommandBuffer, Image, ImageView, ImageViewDescription, QueueType, SampledImageId, StorageImageId};
+use sgpu::{AccessType, Blas, Buffer, BufferId, CommandBuffer, Image, ImageView, ImageViewDescription, QueueType, SampledImageId, StorageImageId, Tlas};
 
-use crate::access::{self, BufferAccess, ImageAccess, SampledImageAccess, StorageImageAccess};
+use crate::access::{self, AsAccess, BufferAccess, ImageAccess, SampledImageAccess, StorageImageAccess};
 use crate::graph::ResourcePool;
-use crate::resource::{ImageViewRef, PassBuffer, PassBufferId, PassImage, PassImageId, PassImageView};
+use crate::resource::{ImageViewRef, PassAsId, PassBlas, PassBlasId, PassBuffer, PassBufferId, PassImage, PassImageId, PassImageView, PassTlas, PassTlasId};
 
 /// This represents a bit of GPU work
 pub trait Node<R, D> {
@@ -51,6 +51,7 @@ pub struct NodeWriter<'a> {
     pool: &'a mut ResourcePool,
     pub(crate) image_accesses: Vec<ImageUse>,
     pub(crate) buffer_accesses: Vec<(PassBufferId, AccessType)>,
+    pub(crate) as_accesses: Vec<(PassAsId, AccessType)>,
 }
 
 impl<'a> NodeWriter<'a> {
@@ -59,6 +60,7 @@ impl<'a> NodeWriter<'a> {
             pool,
             image_accesses: Vec::new(),
             buffer_accesses: Vec::new(),
+            as_accesses: Vec::new(),
         }
     }
 
@@ -66,6 +68,18 @@ impl<'a> NodeWriter<'a> {
     pub fn buffer<A: BufferAccess>(&mut self, id: PassBufferId) -> PassBuffer<A> {
         self.buffer_accesses.push((id, A::ACCESS));
         PassBuffer::new(self.pool.check_buffer_raw(id))
+    }
+
+    /// Get the registered `Tlas` with given Access
+    pub fn tlas<A: AsAccess>(&mut self, id: PassTlasId) -> PassTlas<A> {
+        self.as_accesses.push((PassAsId::Tlas(id), A::ACCESS));
+        PassTlas::new(self.pool.check_tlas_raw(id))
+    }
+
+    /// Get the registered `Blas` with given Access
+    pub fn blas<A: AsAccess>(&mut self, id: PassBlasId) -> PassBlas<A> {
+        self.as_accesses.push((PassAsId::Blas(id), A::ACCESS));
+        PassBlas::new(self.pool.check_blas_raw(id))
     }
 
     /// Get Image with given Access
@@ -110,13 +124,19 @@ pub struct ExecutionContext<'a> {
 
 impl<'a> ExecutionContext<'a> {
     /// Get the underlying command buffer
-    pub fn cmd(&mut self) -> &mut CommandBuffer { self.cmd }
+    pub fn cmd(&mut self) -> &mut CommandBuffer {
+        self.cmd
+    }
 
     /// Get `sgpu::Image`
-    pub fn image<A: ImageAccess>(&self, image: PassImage<A>) -> Image { self.pool.image_at(image.index, self.curr_frame) }
+    pub fn image<A: ImageAccess>(&self, image: PassImage<A>) -> Image {
+        self.pool.image_at(image.index, self.curr_frame)
+    }
 
     /// Get `sgpu::Image`
-    pub fn image_from_view<A: ImageAccess>(&self, view: PassImageView<A>) -> Image { self.pool.image_at(view.image, self.curr_frame) }
+    pub fn image_from_view<A: ImageAccess>(&self, view: PassImageView<A>) -> Image {
+        self.pool.image_at(view.image, self.curr_frame)
+    }
 
     /// Get the `sgpu::ImageView`
     pub fn view<A: ImageAccess>(&self, view: PassImageView<A>) -> ImageView {
@@ -143,8 +163,22 @@ impl<'a> ExecutionContext<'a> {
     }
 
     /// Get `sgpu::Buffer`
-    pub fn buffer<A: BufferAccess>(&self, buffer: PassBuffer<A>) -> Buffer { self.pool.buffer_at(buffer.index, self.curr_frame) }
+    pub fn buffer<A: BufferAccess>(&self, buffer: PassBuffer<A>) -> Buffer {
+        self.pool.buffer_at(buffer.index, self.curr_frame)
+    }
+
+    /// Get the registered `sgpu::Tlas`
+    pub fn tlas<A: AsAccess>(&self, tlas: PassTlas<A>) -> Tlas {
+        self.pool.tlas_at(tlas.index)
+    }
+
+    /// Get the registered `sgpu::Blas`
+    pub fn blas<A: AsAccess>(&self, blas: PassBlas<A>) -> Blas {
+        self.pool.blas_at(blas.index)
+    }
 
     /// Get descriptor id of Buffer
-    pub fn descriptor_index<A: BufferAccess>(&self, buffer: PassBuffer<A>) -> BufferId<A::U> { self.pool.buffer_at(buffer.index, self.curr_frame).descriptor_index() }
+    pub fn descriptor_index<A: BufferAccess>(&self, buffer: PassBuffer<A>) -> BufferId<A::U> {
+        self.pool.buffer_at(buffer.index, self.curr_frame).descriptor_index()
+    }
 }

@@ -28,3 +28,6 @@ pub fn add_shader_directory(path: &str) {
     let output = dir.join("sgpu.slang");
     std::fs::write(output, include_bytes!("sgpu.slang")).expect("Failed to write sgpu.slang to the requested directory");
 }
+
+// todo:
+// we need to pass the blas create into during build, seems wrong.

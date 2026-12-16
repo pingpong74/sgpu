@@ -1,11 +1,12 @@
 use crate::{
-    Buffer, BufferDescription, BufferUsage, ComputePipeline, Counter, Image, ImageDescription, ImageUsage, ImageView, ImageViewDescription, MemoryType, PooledResourceDescription, ResourceRequirements, Sampler, SamplerDescription,
+    AccelerationStructureBuildSizes, Blas, BlasBuildSizesDescription, BlasDescription, Buffer, BufferDescription, BufferUsage, ComputePipeline, Counter, Image, ImageDescription, ImageUsage, ImageView, ImageViewDescription, MemoryType, PooledResourceDescription, ResourceRequirements, Sampler,
+    SamplerDescription, Tlas, TlasBuildSizesDescription, TlasDescription,
     api::SgpuInititizationInfo,
     backend::{
         commands::*,
         descriptors::BindlessDescriptorSet,
         device::Device,
-        resources::{InnerBuffer, InnerImage, InnerImageView},
+        resources::{InnerAccelerationStructure, InnerBuffer, InnerImage, InnerImageView},
     },
     commands::{CommandBuffer, QueueType},
     pipeline::{RasterizationPipeline, RasterizationPipelineDescription, ShaderModule},
@@ -34,6 +35,7 @@ pub(crate) struct Context {
     pub(crate) images: RwLock<SlotMap<DefaultKey, InnerImage>>,
     pub(crate) image_views: RwLock<SlotMap<DefaultKey, InnerImageView>>,
     pub(crate) samplers: RwLock<SlotMap<DefaultKey, vk::Sampler>>,
+    pub(crate) acceleration_structures: RwLock<SlotMap<DefaultKey, InnerAccelerationStructure>>,
 
     pub(crate) thread_cmd_pool_pool: RwLock<HashMap<ThreadId, ThreadCommandPools>>,
 }
@@ -55,6 +57,7 @@ impl Context {
             images: RwLock::new(Default::default()),
             image_views: RwLock::new(Default::default()),
             samplers: RwLock::new(Default::default()),
+            acceleration_structures: RwLock::new(Default::default()),
 
             thread_cmd_pool_pool: RwLock::new(HashMap::new()),
         }
@@ -63,6 +66,7 @@ impl Context {
     pub(crate) fn create_buffer(&self, desc: &BufferDescription) -> Buffer {
         let inner_buffer = self.device.create_buffer(desc);
         let buffer = inner_buffer.buffer;
+        let device_address = inner_buffer.device_address;
         let id = self.buffers.write().unwrap().insert(inner_buffer);
         // Janky stuff
         if desc.usage.contains(BufferUsage::STORAGE) {
@@ -72,6 +76,8 @@ impl Context {
         Buffer {
             raw: buffer,
             id,
+            device_address,
+            size: desc.size,
         }
     }
 
@@ -215,6 +221,8 @@ impl Context {
             .map(|member| {
                 let inner = self.device.create_pooled_buffer(&member.desc, allocation.clone(), member.offset);
                 let buffer = inner.buffer;
+                let device_address = inner.device_address;
+                let size = inner.size;
                 let id = self.buffers.write().unwrap().insert(inner);
 
                 if member.desc.usage.contains(BufferUsage::STORAGE) {
@@ -224,6 +232,8 @@ impl Context {
                 Buffer {
                     raw: buffer,
                     id,
+                    device_address,
+                    size,
                 }
             })
             .collect();
@@ -269,7 +279,93 @@ impl Context {
         self.device.destroy_sampler(sampler.raw);
     }
 
-    pub(crate) fn destroy_pipeline(&self, pipeline: ash::vk::Pipeline) { unsafe { self.device.handle.destroy_pipeline(pipeline, None) }; }
+    pub(crate) fn blas_build_sizes(&self, desc: &BlasBuildSizesDescription) -> AccelerationStructureBuildSizes {
+        self.device.blas_build_sizes(desc)
+    }
+
+    pub(crate) fn tlas_build_sizes(&self, desc: &TlasBuildSizesDescription) -> AccelerationStructureBuildSizes {
+        self.device.tlas_build_sizes(desc)
+    }
+
+    pub(crate) fn create_blas(&self, desc: &BlasDescription) -> Blas {
+        let geo_types: Vec<_> = desc.geometries.iter().map(|geo| geo.to_type()).collect();
+        let sizes = self.device.blas_build_sizes(&BlasBuildSizesDescription {
+            geometries: &geo_types,
+            flags: desc.flags,
+        });
+
+        {
+            let buffers = self.buffers.read().unwrap();
+            let storage = buffers.get(desc.buffer.id).expect("Invalid BLAS storage buffer");
+            assert!(desc.offset + sizes.as_size <= storage.size, "BLAS region at offset {} + size {} exceeds its buffer of {} bytes", desc.offset, sizes.as_size, storage.size);
+        }
+
+        let (raw, device_address) = self.device.create_acceleration_structure(sizes.as_size, desc.offset, desc.buffer, vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
+        let inner = InnerAccelerationStructure {
+            accel: raw,
+            device_address,
+            flags: desc.flags,
+            max_instances: None,
+            geometries: desc.geometries.to_vec(),
+        };
+        let device_address = inner.device_address;
+        let id = self.acceleration_structures.write().unwrap().insert(inner);
+
+        Blas {
+            raw,
+            device_address,
+            id,
+        }
+    }
+
+    pub(crate) fn create_tlas(&self, desc: &TlasDescription) -> Tlas {
+        assert!(desc.max_instances > 0, "A TLAS needs room for at least one instance");
+
+        let sizes = self.device.tlas_build_sizes(&TlasBuildSizesDescription {
+            max_instances: desc.max_instances,
+            flags: desc.flags,
+        });
+
+        {
+            let buffers = self.buffers.read().unwrap();
+            let storage = buffers.get(desc.buffer.id).expect("Invalid TLAS storage buffer");
+            assert!(desc.offset + sizes.as_size <= storage.size, "TLAS at offset {} + size {} exceeds its buffer of {} bytes", desc.offset, sizes.as_size, storage.size);
+        }
+
+        let (raw, device_address) = self.device.create_acceleration_structure(sizes.as_size, desc.offset, desc.buffer, vk::AccelerationStructureTypeKHR::TOP_LEVEL);
+        let inner = InnerAccelerationStructure {
+            accel: raw,
+            device_address,
+            flags: desc.flags,
+            max_instances: Some(desc.max_instances),
+            geometries: Vec::new(),
+        };
+        let device_address = inner.device_address;
+        let id = self.acceleration_structures.write().unwrap().insert(inner);
+
+        // Bindless slot for the descriptor array route into shaders
+        self.bindless_descriptor_set.write_acceleration_structure(&self.device, raw, id.data().as_ffi() as u32);
+
+        Tlas {
+            raw,
+            device_address,
+            id,
+        }
+    }
+
+    pub(crate) fn destroy_blas(&self, blas: Blas) {
+        let inner = self.acceleration_structures.write().unwrap().remove(blas.id).expect("Tried to destroy Blas twice");
+        self.device.destroy_acceleration_structure(inner);
+    }
+
+    pub(crate) fn destroy_tlas(&self, tlas: Tlas) {
+        let inner = self.acceleration_structures.write().unwrap().remove(tlas.id).expect("Tried to destroy Tlas twice");
+        self.device.destroy_acceleration_structure(inner);
+    }
+
+    pub(crate) fn destroy_pipeline(&self, pipeline: ash::vk::Pipeline) {
+        unsafe { self.device.handle.destroy_pipeline(pipeline, None) };
+    }
 
     pub(crate) fn destroy_image(&self, image: Image) {
         let inner = self.images.write().unwrap().remove(image.id).expect("Tried to destroy Image twice");
@@ -287,9 +383,13 @@ impl Context {
         }
     }
 
-    pub(crate) fn create_raster_pipeline(&self, dec: &RasterizationPipelineDescription) -> RasterizationPipeline { self.device.create_raster_pipeline(&self.bindless_descriptor_set, dec) }
+    pub(crate) fn create_raster_pipeline(&self, dec: &RasterizationPipelineDescription) -> RasterizationPipeline {
+        self.device.create_raster_pipeline(&self.bindless_descriptor_set, dec)
+    }
 
-    pub(crate) fn create_compute_pipeline(&self, module: &ShaderModule) -> ComputePipeline { self.device.create_compute_pipeline(&self.bindless_descriptor_set, module) }
+    pub(crate) fn create_compute_pipeline(&self, module: &ShaderModule) -> ComputePipeline {
+        self.device.create_compute_pipeline(&self.bindless_descriptor_set, module)
+    }
 
     pub(crate) fn create_query_pool(&self, query_count: u32) -> QueryPool {
         QueryPool {
@@ -304,7 +404,9 @@ impl Context {
         self.queues.get_queue(queue_type).poll(&self.device, value)
     }
 
-    pub(crate) fn wait_idle(&self) { self.device.wait_idle(); }
+    pub(crate) fn wait_idle(&self) {
+        self.device.wait_idle();
+    }
 
     pub(crate) fn wait(&self, counter: Counter) {
         let (queue_type, value) = counter.decode();
@@ -342,6 +444,7 @@ impl Drop for Context {
         self.buffers.write().unwrap().drain().for_each(|(_, buffer)| self.device.destroy_buffer(buffer));
         self.images.write().unwrap().drain().for_each(|(_, img)| self.device.destroy_image(img));
         self.samplers.write().unwrap().drain().for_each(|(_, sampler)| self.device.destroy_sampler(sampler));
+        self.acceleration_structures.write().unwrap().drain().for_each(|(_, inner)| self.device.destroy_acceleration_structure(inner));
 
         self.bindless_descriptor_set.cleanup(&self.device);
         self.device.cleanup();

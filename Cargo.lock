@@ -2193,6 +2193,7 @@ dependencies = [
 name = "sgpu-shaders"
 version = "0.1.0"
 dependencies = [
+ "glam 0.34.2",
  "spirv-std",
 ]
 

@@ -6,9 +6,13 @@ pub struct QueryPool {
 }
 
 impl QueryPool {
-    pub fn query_count(&self) -> u32 { self.query_count }
+    pub fn query_count(&self) -> u32 {
+        self.query_count
+    }
 
-    pub fn timestamp_period(&self) -> f32 { crate::CONTEXT.get().expect("Not initialized").device.timestamp_period }
+    pub fn timestamp_period(&self) -> f32 {
+        crate::CONTEXT.get().expect("Not initialized").device.timestamp_period
+    }
 
     pub fn get_timestamps(&self, first_query: u32, query_count: u32) -> Vec<u64> {
         assert!((first_query + query_count) <= self.query_count, "Query range out of bounds");
@@ -26,5 +30,7 @@ impl QueryPool {
 }
 
 impl Drop for QueryPool {
-    fn drop(&mut self) { crate::CONTEXT.get().unwrap().device.destroy_query_pool(self.raw); }
+    fn drop(&mut self) {
+        crate::CONTEXT.get().unwrap().device.destroy_query_pool(self.raw);
+    }
 }

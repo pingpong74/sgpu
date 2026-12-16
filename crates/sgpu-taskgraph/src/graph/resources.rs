@@ -4,7 +4,7 @@ use sgpu::*;
 use smallvec::SmallVec;
 
 use super::compile::alias::{Heap, HeapMember};
-use crate::resource::{PassBufferId, PassImageId};
+use crate::resource::{PassBlasId, PassBufferId, PassImageId, PassTlasId};
 
 pub(crate) enum InnerImage {
     //External Image supplied by the user
@@ -34,9 +34,13 @@ impl InnerImage {
         }
     }
 
-    pub(crate) fn is_graph_owned(&self) -> bool { matches!(self, Self::Persistent { .. } | Self::Transient { .. }) }
+    pub(crate) fn is_graph_owned(&self) -> bool {
+        matches!(self, Self::Persistent { .. } | Self::Transient { .. })
+    }
 
-    pub(crate) fn is_transient(&self) -> bool { matches!(self, Self::Transient { .. }) }
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient { .. })
+    }
 }
 
 pub(crate) enum InnerBuffer {
@@ -71,7 +75,9 @@ impl InnerBuffer {
         }
     }
 
-    pub(crate) fn is_transient(&self) -> bool { matches!(self, Self::Transient { .. }) }
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient { .. })
+    }
 }
 
 const MAX_VIEWS_PER_SPEC: usize = 8;
@@ -109,7 +115,9 @@ impl ImageViewPool {
     }
 
     /// The subresource range the view spec at `view` covers.
-    fn subresources(&self, view: u32) -> ImageSubresources { self.specs[view as usize].image_view_desc.subresources }
+    fn subresources(&self, view: u32) -> ImageSubresources {
+        self.specs[view as usize].image_view_desc.subresources
+    }
 
     // moves items into retired queue
     fn destroy_slot(&mut self, image_id: u32) {
@@ -199,6 +207,10 @@ pub(crate) struct ResourcePool {
     graph_id: u32,
     pub(crate) images: Vec<InnerImage>,
     pub(crate) buffers: Vec<InnerBuffer>,
+    /// Registered acceleration structures. The user owns them: the pool only
+    /// hands them back out, and never destroys them.
+    pub(crate) tlasses: Vec<Tlas>,
+    pub(crate) blases: Vec<Blas>,
     views: ImageViewPool,
 }
 
@@ -208,6 +220,8 @@ impl ResourcePool {
             graph_id: next_graph_id(),
             images: Vec::new(),
             buffers: Vec::new(),
+            tlasses: Vec::new(),
+            blases: Vec::new(),
             views: ImageViewPool::default(),
         }
     }
@@ -224,13 +238,60 @@ impl ResourcePool {
         id
     }
 
-    pub(crate) fn check_image_raw(&self, id: PassImageId) -> u32 { id.check_graph(self.graph_id) }
+    pub(crate) fn push_tlas(&mut self, tlas: Tlas) -> PassTlasId {
+        let id = PassTlasId::new(self.tlasses.len() as u32, self.graph_id);
+        self.tlasses.push(tlas);
+        id
+    }
 
-    pub(crate) fn check_buffer_raw(&self, id: PassBufferId) -> u32 { id.check_graph(self.graph_id) }
+    pub(crate) fn push_blas(&mut self, blas: Blas) -> PassBlasId {
+        let id = PassBlasId::new(self.blases.len() as u32, self.graph_id);
+        self.blases.push(blas);
+        id
+    }
 
-    pub(crate) fn get_image(&self, id: PassImageId) -> &InnerImage { &self.images[id.check_graph(self.graph_id) as usize] }
+    pub(crate) fn check_image_raw(&self, id: PassImageId) -> u32 {
+        id.check_graph(self.graph_id)
+    }
 
-    pub(crate) fn get_buffer(&self, id: PassBufferId) -> &InnerBuffer { &self.buffers[id.check_graph(self.graph_id) as usize] }
+    pub(crate) fn check_buffer_raw(&self, id: PassBufferId) -> u32 {
+        id.check_graph(self.graph_id)
+    }
+
+    pub(crate) fn check_tlas_raw(&self, id: PassTlasId) -> u32 {
+        id.check_graph(self.graph_id)
+    }
+
+    pub(crate) fn check_blas_raw(&self, id: PassBlasId) -> u32 {
+        id.check_graph(self.graph_id)
+    }
+
+    /// The registered `Tlas` behind `index`.
+    pub(crate) fn tlas_at(&self, index: u32) -> Tlas {
+        self.tlasses[index as usize]
+    }
+
+    /// The registered `Blas` behind `index`.
+    pub(crate) fn blas_at(&self, index: u32) -> Blas {
+        self.blases[index as usize]
+    }
+
+    /// Whether this exact acceleration structure is already registered.
+    pub(crate) fn has_tlas(&self, tlas: Tlas) -> bool {
+        self.tlasses.contains(&tlas)
+    }
+
+    pub(crate) fn has_blas(&self, blas: Blas) -> bool {
+        self.blases.contains(&blas)
+    }
+
+    pub(crate) fn get_image(&self, id: PassImageId) -> &InnerImage {
+        &self.images[id.check_graph(self.graph_id) as usize]
+    }
+
+    pub(crate) fn get_buffer(&self, id: PassBufferId) -> &InnerBuffer {
+        &self.buffers[id.check_graph(self.graph_id) as usize]
+    }
 
     /// Rebind an external image
     pub(crate) fn set_image(&mut self, id: PassImageId, image: Image) {
@@ -248,10 +309,14 @@ impl ResourcePool {
         }
     }
 
-    pub(crate) fn register_view(&mut self, image_id: u32, desc: ImageViewDescription) -> u32 { self.views.register(image_id, desc) }
+    pub(crate) fn register_view(&mut self, image_id: u32, desc: ImageViewDescription) -> u32 {
+        self.views.register(image_id, desc)
+    }
 
     /// The subresource range the registered view spec `view` covers.
-    pub(crate) fn view_subresources(&self, view: u32) -> ImageSubresources { self.views.subresources(view) }
+    pub(crate) fn view_subresources(&self, view: u32) -> ImageSubresources {
+        self.views.subresources(view)
+    }
 
     /// The view of `image_id`'s instance in `slot`, creating it on first use.
     pub(crate) fn view(&self, image_id: u32, slot: usize) -> ImageView {
@@ -265,13 +330,19 @@ impl ResourcePool {
 
     /// Creates the views that are missing for the current instances of every
     /// registered image, retiring views of evicted instances.
-    pub(crate) fn refresh_views(&mut self) { self.views.refresh(&self.images); }
+    pub(crate) fn refresh_views(&mut self) {
+        self.views.refresh(&self.images);
+    }
 
     /// The image behind `index` in frame slot `slot`
-    pub(crate) fn image_at(&self, index: u32, slot: usize) -> Image { self.images[index as usize].image_at(slot) }
+    pub(crate) fn image_at(&self, index: u32, slot: usize) -> Image {
+        self.images[index as usize].image_at(slot)
+    }
 
     /// The buffer behind `index` in frame slot `slot`
-    pub(crate) fn buffer_at(&self, index: u32, slot: usize) -> Buffer { self.buffers[index as usize].buffer_at(slot) }
+    pub(crate) fn buffer_at(&self, index: u32, slot: usize) -> Buffer {
+        self.buffers[index as usize].buffer_at(slot)
+    }
 
     /// Point every resizable image at a new extent and recreate the persistant images
     pub(crate) fn resize_images(&mut self, width: u32, height: u32, slots: usize) {
@@ -533,4 +604,6 @@ fn member_requirements(pool: &ResourcePool, member: &HeapMember, aliased: bool) 
 
 static NEXT_GRAPH_ID: AtomicU32 = AtomicU32::new(1);
 
-pub(crate) fn next_graph_id() -> u32 { NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed) }
+pub(crate) fn next_graph_id() -> u32 {
+    NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed)
+}

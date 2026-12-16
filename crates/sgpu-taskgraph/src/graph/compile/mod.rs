@@ -7,6 +7,7 @@ use crate::{
     PassBufferId,
     graph::{ErasedNode, ResourcePool},
     node::ImageUse,
+    resource::PassAsId,
 };
 use sgpu::{AccessType, QueueType};
 
@@ -29,6 +30,7 @@ pub(crate) struct NodeDeclaration<'g, R, D> {
     pub(crate) queue: QueueType,
     pub(crate) images: Vec<ImageUse>,
     pub(crate) buffers: Vec<(PassBufferId, AccessType)>,
+    pub(crate) as_accesses: Vec<(PassAsId, AccessType)>,
     pub(crate) built: Box<dyn ErasedNode<R, D> + 'g>,
 }
 
@@ -155,6 +157,7 @@ mod tests {
             queue: QueueType::Graphics,
             images,
             buffers: Vec::new(),
+            as_accesses: Vec::new(),
             built: Box::new(TestNode),
         }
     }

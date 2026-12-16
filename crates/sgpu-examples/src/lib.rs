@@ -50,8 +50,8 @@ pub fn create_moss_texture() -> Image {
         ..Default::default()
     });
     recorder.copy_buffer_to_image(
-        &staging,
-        &texture,
+        staging,
+        texture,
         &[
             BufferImageCopyRegion {
                 image_extent: Extent3D {
@@ -103,7 +103,9 @@ impl<A: Application> Runner<A> {
 }
 
 impl<A: Application> Default for Runner<A> {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<A: Application> ApplicationHandler for Runner<A> {
@@ -113,8 +115,6 @@ impl<A: Application> ApplicationHandler for Runner<A> {
         }
 
         let window = event_loop.create_window(WindowAttributes::default()).expect("Failed to create window");
-        window.set_cursor_grab(winit::window::CursorGrabMode::Locked).expect(":(");
-        window.set_cursor_visible(false);
 
         self.start_time = Instant::now();
         self.last_frame = Instant::now();

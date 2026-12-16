@@ -117,6 +117,7 @@ fn collect_lives(pool: &ResourcePool, timelines: &[Timeline]) -> Result<BTreeMap
                 };
                 (HeapMember::Buffer(index), buffer_desc.memory_type as usize)
             }
+            Resource::Tlas(_) | Resource::Blas(_) => unreachable!("acceleration structures are never transient"),
         };
 
         classes.entry(memory_type).or_default().push(Life {

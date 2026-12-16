@@ -22,7 +22,7 @@ mod tests {
         });
 
         let mut cmd = crate::record(QueueType::Graphics);
-        cmd.fill_buffer(&buffer, 0, 400, 0xDEADBEEF);
+        cmd.fill_buffer(buffer, 0, 400, 0xDEADBEEF);
         crate::wait(crate::submit(&[cmd]));
 
         {
@@ -45,7 +45,7 @@ mod tests {
 
         for i in 0..32u32 {
             let mut cmd = crate::record(QueueType::Graphics);
-            cmd.fill_buffer(&buffer, 0, 4 * 64, i);
+            cmd.fill_buffer(buffer, 0, 4 * 64, i);
             crate::wait(crate::submit(&[cmd]));
 
             {
@@ -79,7 +79,7 @@ mod tests {
                     for j in 0..8u32 {
                         let val = (i as u32) * 100 + j;
                         let mut cmd = crate::record(QueueType::Graphics);
-                        cmd.fill_buffer(&buffer, 0, BUF_SIZE, val);
+                        cmd.fill_buffer(buffer, 0, BUF_SIZE, val);
                         crate::wait(crate::submit(&[cmd]));
 
                         {
@@ -111,13 +111,13 @@ mod tests {
 
         // Transfer queue writes
         let mut transfer_cmd = crate::record(QueueType::Transfer);
-        transfer_cmd.fill_buffer(&buffer, 0, 4 * 64, 0xCAFEBABE);
+        transfer_cmd.fill_buffer(buffer, 0, 4 * 64, 0xCAFEBABE);
         let transfer_counter = crate::submit(&[transfer_cmd]);
 
         // Graphics queue waits for transfer before its own fill
         let mut gfx_cmd = crate::record(QueueType::Graphics);
         gfx_cmd.wait_for(transfer_counter, PipelineStage::ALL_COMMANDS);
-        gfx_cmd.fill_buffer(&buffer, 0, 4 * 64, 0x12345678);
+        gfx_cmd.fill_buffer(buffer, 0, 4 * 64, 0x12345678);
         let gfx_counter = crate::submit(&[gfx_cmd]);
 
         crate::wait(gfx_counter);
@@ -152,7 +152,7 @@ mod tests {
             .iter()
             .map(|buf| {
                 let mut cmd = crate::record(QueueType::Graphics);
-                cmd.fill_buffer(buf, 0, 4 * 16, 0xABCD);
+                cmd.fill_buffer(*buf, 0, 4 * 16, 0xABCD);
                 crate::submit(&[cmd])
             })
             .collect();

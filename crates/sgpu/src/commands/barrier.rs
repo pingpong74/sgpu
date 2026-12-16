@@ -80,8 +80,13 @@ pub enum AccessType {
     RayTracingShaderColorInputAttachmentRead,
     RayTracingShaderDepthStencilInputAttachmentRead,
     RayTracingShaderAccelerationStructureRead,
+    ComputeShaderAccelerationStructureRead,
+    FragmentShaderAccelerationStructureRead,
+    AnyShaderAccelerationStructureRead,
     AccelerationStructureBuildWrite,
+    AccelerationStructureBuildReadWrite,
     AccelerationStructureBuildRead,
+    AccelerationStructureBuildInputRead,
     AccelerationStructureBufferWrite,
     General,
 }
@@ -350,14 +355,39 @@ impl AccessType {
                 access: vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
                 image_layout: vk::ImageLayout::UNDEFINED,
             },
+            Self::ComputeShaderAccelerationStructureRead => AccessInfo {
+                stage: vk::PipelineStageFlags2::COMPUTE_SHADER,
+                access: vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
+                image_layout: vk::ImageLayout::UNDEFINED,
+            },
+            Self::FragmentShaderAccelerationStructureRead => AccessInfo {
+                stage: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                access: vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
+                image_layout: vk::ImageLayout::UNDEFINED,
+            },
+            Self::AnyShaderAccelerationStructureRead => AccessInfo {
+                stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+                access: vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
+                image_layout: vk::ImageLayout::UNDEFINED,
+            },
             Self::AccelerationStructureBuildWrite => AccessInfo {
                 stage: vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
                 access: vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
                 image_layout: vk::ImageLayout::UNDEFINED,
             },
+            Self::AccelerationStructureBuildReadWrite => AccessInfo {
+                stage: vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                access: vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+                image_layout: vk::ImageLayout::UNDEFINED,
+            },
             Self::AccelerationStructureBuildRead => AccessInfo {
                 stage: vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
                 access: vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR,
+                image_layout: vk::ImageLayout::UNDEFINED,
+            },
+            Self::AccelerationStructureBuildInputRead => AccessInfo {
+                stage: vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+                access: vk::AccessFlags2::SHADER_READ,
                 image_layout: vk::ImageLayout::UNDEFINED,
             },
             Self::AccelerationStructureBufferWrite => AccessInfo {
@@ -374,10 +404,14 @@ impl AccessType {
     }
 
     #[inline]
-    pub fn stage(self) -> crate::PipelineStage { crate::PipelineStage::from_bits_retain(self.info().stage.as_raw()) }
+    pub fn stage(self) -> crate::PipelineStage {
+        crate::PipelineStage::from_bits_retain(self.info().stage.as_raw())
+    }
 
     #[inline]
-    pub fn layout_differs(self, prev: AccessType) -> bool { self.info().image_layout != prev.info().image_layout }
+    pub fn layout_differs(self, prev: AccessType) -> bool {
+        self.info().image_layout != prev.info().image_layout
+    }
 
     pub fn is_write(self) -> bool {
         matches!(
@@ -397,6 +431,7 @@ impl AccessType {
                 | Self::TransferWrite
                 | Self::HostWrite
                 | Self::AccelerationStructureBuildWrite
+                | Self::AccelerationStructureBuildReadWrite
                 | Self::AccelerationStructureBufferWrite
                 | Self::General
         )

@@ -2,7 +2,11 @@ use std::collections::HashMap;
 
 use sgpu::{AccessType, ImageAspect, ImageSubresources, PipelineStage};
 
-use crate::{PassBufferId, PassImageId, graph::ResourcePool, resource::ImageViewRef};
+use crate::{
+    PassBufferId, PassImageId,
+    graph::{InnerBuffer, ResourcePool},
+    resource::{ImageViewRef, PassAsId, PassBlasId, PassTlasId},
+};
 
 use super::{GraphError, NodeDeclaration};
 
@@ -10,6 +14,8 @@ use super::{GraphError, NodeDeclaration};
 pub enum Resource {
     Image(PassImageId),
     Buffer(PassBufferId),
+    Tlas(PassTlasId),
+    Blas(PassBlasId),
 }
 
 /// Where one access group runs on a single queue.
@@ -49,12 +55,18 @@ pub(crate) struct AccessGroup {
 }
 
 impl AccessGroup {
-    pub(crate) fn is_write(&self) -> bool { self.accesses.iter().any(|access| access.access.is_write()) }
+    pub(crate) fn is_write(&self) -> bool {
+        self.accesses.iter().any(|access| access.access.is_write())
+    }
 
-    pub(crate) fn has_present(&self) -> bool { self.accesses.iter().any(|access| access.access == AccessType::Present) }
+    pub(crate) fn has_present(&self) -> bool {
+        self.accesses.iter().any(|access| access.access == AccessType::Present)
+    }
 
     /// Stages of the accesses made on `queue`.
-    pub(crate) fn stage_on(&self, queue: usize) -> PipelineStage { self.accesses.iter().filter(|access| access.queue == queue).fold(PipelineStage::NONE, |acc, access| acc | access.access.stage()) }
+    pub(crate) fn stage_on(&self, queue: usize) -> PipelineStage {
+        self.accesses.iter().filter(|access| access.queue == queue).fold(PipelineStage::NONE, |acc, access| acc | access.access.stage())
+    }
 
     /// Assigns Group spans
     pub(crate) fn assign_group_span(&mut self, task_to_batch: &[usize]) {
@@ -79,7 +91,9 @@ impl AccessGroup {
     }
 
     /// The queues this group runs on.
-    pub(crate) fn queues(&self) -> impl Iterator<Item = usize> + '_ { (0..3).filter(move |&queue| self.spans[queue].is_some()) }
+    pub(crate) fn queues(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..3).filter(move |&queue| self.spans[queue].is_some())
+    }
 
     /// Where the group starts on one queue it runs on.
     pub(crate) fn first(&self, queue: usize) -> BatchIndex {
@@ -97,16 +111,24 @@ impl AccessGroup {
         }
     }
 
-    fn span_on(&self, queue: usize) -> GroupSpan { self.spans[queue].expect("group does not run on this queue") }
+    fn span_on(&self, queue: usize) -> GroupSpan {
+        self.spans[queue].expect("group does not run on this queue")
+    }
 
     /// Earlier (queue, batch)
-    pub(crate) fn first_batch(&self) -> BatchIndex { self.queues().map(|queue| self.first(queue)).min().expect("group has members") }
+    pub(crate) fn first_batch(&self) -> BatchIndex {
+        self.queues().map(|queue| self.first(queue)).min().expect("group has members")
+    }
 
     /// The earliest batch any queue runs this group at.
-    pub(crate) fn start(&self) -> usize { self.spans.iter().flatten().map(|span| span.first_batch).min().expect("group has members") }
+    pub(crate) fn start(&self) -> usize {
+        self.spans.iter().flatten().map(|span| span.first_batch).min().expect("group has members")
+    }
 
     /// The latest wave any queue runs this group at.
-    pub(crate) fn end(&self) -> usize { self.spans.iter().flatten().map(|span| span.last_batch).max().expect("group has members") }
+    pub(crate) fn end(&self) -> usize {
+        self.spans.iter().flatten().map(|span| span.last_batch).max().expect("group has members")
+    }
 }
 
 /// Which frame's use of a resource a wait refers to.
@@ -129,6 +151,10 @@ pub(crate) struct PreviousUse {
 pub(crate) struct Timeline {
     pub(crate) resource: Resource,
     pub(crate) transient: bool,
+    /// The resource is one object across every frame slot (an acceleration
+    /// structure, or an external buffer): its previous use was the previous
+    /// frame's, not this slot's last one.
+    pub(crate) shared: bool,
     pub(crate) groups: Vec<AccessGroup>,
     /// What must finish before groups[0] starts
     pub(crate) previous_use: PreviousUse,
@@ -205,6 +231,7 @@ pub(crate) fn build_timelines<'g, R, D>(pool: &ResourcePool, nodes: &[NodeDeclar
                 timelines.push(Timeline {
                     resource,
                     transient: pool.get_image(img_use.image).is_transient(),
+                    shared: false,
                     groups: Vec::new(),
                     previous_use: PreviousUse {
                         timeline: usize::MAX,
@@ -244,6 +271,49 @@ pub(crate) fn build_timelines<'g, R, D>(pool: &ResourcePool, nodes: &[NodeDeclar
                 timelines.push(Timeline {
                     resource,
                     transient: pool.get_buffer(buffer).is_transient(),
+                    shared: matches!(pool.get_buffer(buffer), InnerBuffer::External(_)),
+                    groups: Vec::new(),
+                    previous_use: PreviousUse {
+                        timeline: usize::MAX,
+                        group: usize::MAX,
+                        frame: Frame::Previous,
+                    },
+                });
+                timelines.len() - 1
+            });
+
+            if let Err((first, second)) = timelines[timeline].push_group(
+                GroupAccess {
+                    access,
+                    queue: queue_index,
+                    view: ImageViewRef::Default,
+                    range: None,
+                },
+                node,
+                queue_index,
+            ) {
+                return Err(GraphError::SelfDependency {
+                    node,
+                    label: declaration.label,
+                    resource,
+                    first,
+                    second,
+                });
+            }
+        }
+
+        for &(as_id, access) in &declaration.as_accesses {
+            let resource = match as_id {
+                PassAsId::Tlas(id) => Resource::Tlas(id),
+                PassAsId::Blas(id) => Resource::Blas(id),
+            };
+            // Acceleration structures are never graph owned: they are one
+            // object shared by every frame slot.
+            let timeline = *res_to_timeline.entry(resource).or_insert_with(|| {
+                timelines.push(Timeline {
+                    resource,
+                    transient: false,
+                    shared: true,
                     groups: Vec::new(),
                     previous_use: PreviousUse {
                         timeline: usize::MAX,
@@ -289,13 +359,17 @@ pub(crate) fn build_timelines<'g, R, D>(pool: &ResourcePool, nodes: &[NodeDeclar
     Ok(timelines)
 }
 
-pub(super) fn conflicts(previous: &[GroupAccess], next: &[GroupAccess]) -> bool { first_conflict(previous, next).is_some() }
+pub(super) fn conflicts(previous: &[GroupAccess], next: &[GroupAccess]) -> bool {
+    first_conflict(previous, next).is_some()
+}
 
 pub(super) fn first_conflict(previous: &[GroupAccess], next: &[GroupAccess]) -> Option<(AccessType, AccessType)> {
     previous.iter().find_map(|previous| next.iter().find(|next| ranges_overlap(previous.range, next.range) && access_conflicts(previous.access, next.access)).map(|next| (previous.access, next.access)))
 }
 
-pub(super) fn access_conflicts(previous: AccessType, next: AccessType) -> bool { previous.is_write() || next.is_write() || previous.layout_differs(next) || previous == AccessType::Present || next == AccessType::Present }
+pub(super) fn access_conflicts(previous: AccessType, next: AccessType) -> bool {
+    previous.is_write() || next.is_write() || previous.layout_differs(next) || previous == AccessType::Present || next == AccessType::Present
+}
 
 /// Whether two subresource ranges overlap.
 pub(super) fn ranges_overlap(previous: Option<ImageSubresources>, next: Option<ImageSubresources>) -> bool {

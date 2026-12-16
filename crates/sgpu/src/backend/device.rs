@@ -4,7 +4,7 @@ use std::{
 };
 
 use crate::{
-    BufferDescription, ComputePipeline, ImageDescription, ImageViewDescription, MemoryType, SamplerDescription,
+    AccelerationStructureBuildSizes, BlasBuildSizesDescription, Buffer, BufferDescription, ComputePipeline, ImageDescription, ImageViewDescription, MemoryType, SamplerDescription, TlasBuildSizesDescription,
     api::SgpuInititizationInfo,
     backend::{
         commands::{CommandPoolRing, Queue, Queues, ThreadCommandPools},
@@ -12,12 +12,12 @@ use crate::{
         descriptors::BindlessDescriptorSet,
         instance::Instance,
         physical_device::PhysicalDevice,
-        resources::{AllocationSource, InnerBuffer, InnerImage, InnerImageView},
+        resources::{AllocationSource, InnerAccelerationStructure, InnerBuffer, InnerImage, InnerImageView},
     },
     commands::QueueType,
     pipeline::{RasterizationPipeline, RasterizationPipelineDescription, ShaderModule, SpecializationConstant},
 };
-use ash::vk::{self, SemaphoreWaitInfo};
+use ash::{khr::acceleration_structure, vk};
 use gpu_allocator::{
     AllocationSizes, AllocatorDebugSettings,
     vulkan::{AllocationCreateDesc, AllocationScheme, Allocator, AllocatorCreateDesc},
@@ -30,6 +30,9 @@ pub(crate) struct Device {
     pub(crate) allocator: ManuallyDrop<Mutex<Allocator>>,
     pub(crate) queue_families: SmallVec<[u32; 3]>,
     pub(crate) timestamp_period: f32,
+
+    pub(crate) acceleration_structure_funcs: Option<acceleration_structure::Device>,
+    pub(crate) as_scratch_alignment: u64, // this is 1 when rt is disabled
 }
 
 struct SpecializationData {
@@ -75,6 +78,7 @@ impl Device {
         if sgpu_init_info.ray_tracing {
             device_extensions.push(ash::khr::acceleration_structure::NAME.as_ptr());
             device_extensions.push(ash::khr::ray_tracing_pipeline::NAME.as_ptr());
+            device_extensions.push(ash::khr::ray_query::NAME.as_ptr());
             device_extensions.push(ash::khr::deferred_host_operations::NAME.as_ptr());
         }
 
@@ -150,7 +154,7 @@ impl Device {
         let mut ray_query_features = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
 
         if sgpu_init_info.ray_tracing {
-            accel_struct_features = accel_struct_features.acceleration_structure(true);
+            accel_struct_features = accel_struct_features.acceleration_structure(true).descriptor_binding_acceleration_structure_update_after_bind(true);
             rt_pipeline_features = rt_pipeline_features.ray_tracing_pipeline(true);
             ray_query_features = ray_query_features.ray_query(true);
         }
@@ -188,12 +192,25 @@ impl Device {
 
         let timestamp_period = unsafe { instance.handle.get_physical_device_properties(physical_device.handle) }.limits.timestamp_period;
 
+        let acceleration_structure_funcs = sgpu_init_info.ray_tracing.then(|| acceleration_structure::Device::new(&instance.handle, &dev));
+
+        let as_scratch_alignment = if sgpu_init_info.ray_tracing {
+            let mut as_properties = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+            let mut properties2 = vk::PhysicalDeviceProperties2::default().push_next(&mut as_properties);
+            unsafe { instance.handle.get_physical_device_properties2(physical_device.handle, &mut properties2) };
+            (as_properties.min_acceleration_structure_scratch_offset_alignment as u64).max(1)
+        } else {
+            1
+        };
+
         Device {
             queue_families: unique_families,
             handle: dev,
             allocator: ManuallyDrop::new(Mutex::new(allocator)),
             physical_device,
             timestamp_period,
+            acceleration_structure_funcs,
+            as_scratch_alignment,
         }
     }
 
@@ -310,8 +327,7 @@ impl Device {
             self.handle.bind_buffer_memory(buffer, allocation.memory(), allocation.offset()).expect("Failed to bind buffer memory");
         }
 
-        // for future usage
-        let _buffer_address = unsafe { self.handle.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+        let buffer_address = unsafe { self.handle.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
 
         let mapper_ptr = match desc.memory_type {
             MemoryType::HostVisible | MemoryType::PreferHost => Some(allocation.mapped_ptr().unwrap().as_ptr() as *mut u8),
@@ -323,6 +339,7 @@ impl Device {
             size: desc.size,
             mapped_ptr: mapper_ptr,
             allocation: AllocationSource::Dedicated(allocation),
+            device_address: buffer_address,
         }
     }
 
@@ -501,7 +518,7 @@ impl Device {
             self.handle.bind_buffer_memory(buffer, allocation.memory(), allocation.offset() + offset).expect("Failed to bind buffer memory");
         }
 
-        let _buffer_address = unsafe { self.handle.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
+        let buffer_address = unsafe { self.handle.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) };
 
         let mapped_ptr = match desc.memory_type {
             MemoryType::HostVisible | MemoryType::PreferHost => allocation.mapped_ptr().map(|ptr| unsafe { ptr.as_ptr().add(offset as usize) as *mut u8 }),
@@ -513,6 +530,7 @@ impl Device {
             size: desc.size,
             mapped_ptr,
             allocation: AllocationSource::Aliased(allocation),
+            device_address: buffer_address,
         }
     }
 
@@ -537,7 +555,9 @@ impl Device {
     }
 
     #[inline]
-    pub(crate) fn create_command_pool(&self, queue_family_index: u32) -> vk::CommandPool { unsafe { self.handle.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(queue_family_index), None).expect("Failed to create command pool") } }
+    pub(crate) fn create_command_pool(&self, queue_family_index: u32) -> vk::CommandPool {
+        unsafe { self.handle.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(queue_family_index), None).expect("Failed to create command pool") }
+    }
 
     #[inline]
     pub(crate) fn destroy_command_pool(&self, pool: vk::CommandPool) {
@@ -683,7 +703,7 @@ impl Device {
 
     pub(crate) fn wait_queue(&self, queue: &Queue, value: u64) {
         unsafe {
-            self.handle.wait_semaphores(&SemaphoreWaitInfo::default().semaphores(&[queue.semaphore]).values(&[value]), u64::MAX).expect("Failed to wait on Semaphore");
+            self.handle.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[queue.semaphore]).values(&[value]), u64::MAX).expect("Failed to wait on Semaphore");
         }
     }
 
@@ -692,6 +712,66 @@ impl Device {
             ManuallyDrop::drop(&mut self.allocator);
             self.handle.destroy_device(None);
         }
+    }
+}
+
+impl Device {
+    pub(crate) fn blas_build_sizes(&self, desc: &BlasBuildSizesDescription) -> AccelerationStructureBuildSizes {
+        let (geometries, primitive_counts) = desc.to_vk();
+
+        let build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default().ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL).flags(desc.flags.to_vk()).mode(vk::BuildAccelerationStructureModeKHR::BUILD).geometries(&geometries);
+
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+
+        unsafe {
+            self.acceleration_structure_funcs.as_ref().expect("Ray tracing must be enabled for Acceleration Structures").get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &build_info, &primitive_counts, &mut sizes);
+        }
+
+        AccelerationStructureBuildSizes::from_vk(sizes, self.as_scratch_alignment)
+    }
+
+    pub(crate) fn tlas_build_sizes(&self, desc: &TlasBuildSizesDescription) -> AccelerationStructureBuildSizes {
+        let geometry = vk::AccelerationStructureGeometryKHR::default().geometry_type(vk::GeometryTypeKHR::INSTANCES).geometry(vk::AccelerationStructureGeometryDataKHR {
+            instances: vk::AccelerationStructureGeometryInstancesDataKHR::default().array_of_pointers(false),
+        });
+
+        let geometries = [geometry];
+        let primitive_counts = [desc.max_instances];
+
+        let build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default().ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL).flags(desc.flags.to_vk()).mode(vk::BuildAccelerationStructureModeKHR::BUILD).geometries(&geometries);
+
+        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+
+        unsafe {
+            self.acceleration_structure_funcs.as_ref().expect("Ray tracing must be enabled for Acceleration Structures").get_acceleration_structure_build_sizes(vk::AccelerationStructureBuildTypeKHR::DEVICE, &build_info, &primitive_counts, &mut sizes);
+        }
+
+        AccelerationStructureBuildSizes::from_vk(sizes, self.as_scratch_alignment)
+    }
+
+    pub(crate) fn create_acceleration_structure(&self, size: u64, offset: u64, buffer: Buffer, ty: vk::AccelerationStructureTypeKHR) -> (vk::AccelerationStructureKHR, u64) {
+        assert!(size > 0, "acceleration structure size must be > 0");
+
+        let create_info = vk::AccelerationStructureCreateInfoKHR::default().buffer(buffer.raw).offset(offset).size(size).ty(ty);
+
+        let accel = unsafe { self.acceleration_structure_funcs.as_ref().expect("Ray tracing must be enabled for Acceleration structures").create_acceleration_structure(&create_info, None).expect("Failed to create acceleration structure") };
+        let device_address = unsafe { self.acceleration_structure_funcs.as_ref().expect("Ray tracing must be enabled for Acceleration structures").get_acceleration_structure_device_address(&vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(accel)) };
+
+        (accel, device_address)
+    }
+
+    pub(crate) fn destroy_acceleration_structure(&self, accel: InnerAccelerationStructure) {
+        unsafe { self.acceleration_structure_funcs.as_ref().expect("Ray tracing must be enabled for Acceleration structures").destroy_acceleration_structure(accel.accel, None) };
+    }
+
+    pub(crate) fn tlas_geometry_vk<'a>(instance_buffer_address: u64, instance_count: u32) -> (vk::AccelerationStructureGeometryKHR<'a>, vk::AccelerationStructureBuildRangeInfoKHR) {
+        let instances = vk::AccelerationStructureGeometryInstancesDataKHR::default().array_of_pointers(false).data(vk::DeviceOrHostAddressConstKHR {
+            device_address: instance_buffer_address,
+        });
+
+        let geometry = vk::AccelerationStructureGeometryKHR::default().geometry_type(vk::GeometryTypeKHR::INSTANCES).geometry(vk::AccelerationStructureGeometryDataKHR { instances }).flags(vk::GeometryFlagsKHR::empty());
+
+        (geometry, vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(instance_count))
     }
 }
 
