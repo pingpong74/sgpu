@@ -1,15 +1,16 @@
 #![no_std]
 #![cfg_attr(target_arch = "spirv", feature(asm_experimental_arch))]
 
+pub mod ray_query;
+
 use core::marker::PhantomData;
 
-use glam::{Vec2, Vec3};
 use spirv_std::arch;
 use spirv_std::byte_addressable_buffer::ByteAddressableBuffer;
 use spirv_std::memory::{Scope, Semantics};
 use spirv_std::{RuntimeArray, Sampler, TypedBuffer};
 
-use spirv_std::ray_tracing::{AccelerationStructure, CandidateIntersection, CommittedIntersection, RayFlags, RayQuery};
+use spirv_std::ray_tracing::AccelerationStructure;
 
 use spirv_std::image::{Cubemap, Image1d, Image1dI, Image1dU, Image2d, Image2dI, Image2dU, Image3d, Image3dI, Image3dU, StorageImage1d, StorageImage1dI, StorageImage1dU, StorageImage2d, StorageImage2dI, StorageImage2dU, StorageImage3d, StorageImage3dI, StorageImage3dU};
 
@@ -489,190 +490,5 @@ impl TlasId {
             let _ = self.id;
             unimplemented!()
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RayQueryHit {
-    /// Distance along the ray of the hit
-    pub t: f32,
-    /// Barycentric coordinates of the hit inside the triangle
-    pub barycentrics: Vec2,
-    /// The 24 bit `TlasInstance::custom_index` of the hit instance
-    pub instance_custom_index: u32,
-    /// Index of the hit instance inside the TLAS
-    pub instance_id: u32,
-    /// Index of the geometry inside the hit BLAS
-    pub geometry_index: u32,
-    /// Index of the primitive (triangle) inside that geometry
-    pub primitive_index: u32,
-    /// `1` when the ray hit the front face of the triangle, `0` otherwise.
-    /// Needed for Option<_> Optimization
-    front_face: u32,
-}
-
-impl RayQueryHit {
-    #[inline]
-    pub fn is_front_face(&self) -> bool {
-        self.front_face != 0
-    }
-}
-
-/// A ray query initialized for one ray, ready to traverse. Thin typed wrapper
-/// over spirv-std's [`RayQuery`]; the free functions [`ray_closest`],
-/// [`ray_any`] and [`ray_visibility`] are complete traversals built on it.
-pub struct RayQueryTraversal<'a> {
-    query: &'a RayQuery,
-}
-
-impl<'a> RayQueryTraversal<'a> {
-    /// Initializes `query`
-    /// Same arguments as `spriv_std::ray_tracing::RayQuer::initialize`
-    #[inline]
-    pub fn new(tlas: &AccelerationStructure, ray_flags: RayFlags, cull_mask: u32, origin: Vec3, tmin: f32, direction: Vec3, tmax: f32) -> Self {
-        spirv_std::ray_query!(let mut query);
-        unsafe { query.initialize(tlas, ray_flags, cull_mask, origin, tmin, direction, tmax) };
-        Self { query }
-    }
-
-    #[inline]
-    pub fn query(&self) -> &RayQuery {
-        self.query
-    }
-
-    #[inline]
-    pub fn proceed(&self) -> bool {
-        unsafe { self.query.proceed() }
-    }
-
-    #[inline]
-    pub fn candidate(&self) -> CandidateIntersection {
-        unsafe { self.query.get_candidate_intersection_type() }
-    }
-
-    /// Commits the current candidate so it can become the closest hit.
-    /// Only valid for [`CandidateIntersection::Triangle`] candidates.
-    #[inline]
-    pub fn confirm(&self) {
-        unsafe { self.query.confirm_intersection() }
-    }
-
-    /// Stops the traversal; hits committed so far stay readable.
-    #[inline]
-    pub fn terminate(&self) {
-        unsafe { self.query.terminate() }
-    }
-
-    /// The committed hit, or `None` when nothing was hit.
-    #[inline]
-    pub fn closest_hit(&self) -> Option<RayQueryHit> {
-        unsafe {
-            if self.query.get_committed_intersection_type() == CommittedIntersection::None {
-                return None;
-            }
-            Some(RayQueryHit {
-                t: self.query.get_committed_intersection_t(),
-                barycentrics: self.query.get_committed_intersection_barycentrics(),
-                instance_custom_index: self.query.get_committed_intersection_instance_custom_index(),
-                instance_id: self.query.get_committed_intersection_instance_id(),
-                geometry_index: self.query.get_committed_intersection_geometry_index(),
-                primitive_index: self.query.get_committed_intersection_primitive_index(),
-                front_face: self.query.get_committed_intersection_front_face() as u32,
-            })
-        }
-    }
-
-    /// The candidate currently under consideration as a hit. Only valid for
-    /// triangle candidates and only between [`Self::proceed`] and a decision.
-    #[inline]
-    pub fn candidate_hit(&self) -> RayQueryHit {
-        unsafe {
-            RayQueryHit {
-                t: self.query.get_candidate_intersection_t(),
-                barycentrics: self.query.get_candidate_intersection_barycentrics(),
-                instance_custom_index: self.query.get_candidate_intersection_instance_custom_index(),
-                instance_id: self.query.get_candidate_intersection_instance_id(),
-                geometry_index: self.query.get_candidate_intersection_geometry_index(),
-                primitive_index: self.query.get_candidate_intersection_primitive_index(),
-                front_face: self.query.get_candidate_intersection_front_face() as u32,
-            }
-        }
-    }
-
-    #[inline]
-    pub fn generate_intersection(&self, t: f32) {
-        #[cfg(target_arch = "spirv")]
-        unsafe {
-            core::arch::asm!(
-                "OpRayQueryGenerateIntersectionKHR {query} {t}",
-                query = in(reg) self.query,
-                t = in(reg) t,
-            );
-        }
-        #[cfg(not(target_arch = "spirv"))]
-        {
-            let _ = t;
-            unimplemented!()
-        }
-    }
-}
-
-#[inline]
-pub fn ray_closest(tlas: &AccelerationStructure, ray_flags: RayFlags, cull_mask: u32, origin: Vec3, tmin: f32, direction: Vec3, tmax: f32) -> Option<RayQueryHit> {
-    #[cfg(target_arch = "spirv")]
-    {
-        let traversal = RayQueryTraversal::new(tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
-        while traversal.proceed() {
-            if traversal.candidate() == CandidateIntersection::Triangle {
-                traversal.confirm();
-            }
-        }
-        traversal.closest_hit()
-    }
-    #[cfg(not(target_arch = "spirv"))]
-    {
-        let _ = (tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
-        unimplemented!()
-    }
-}
-
-#[inline]
-pub fn ray_any(tlas: &AccelerationStructure, ray_flags: RayFlags, cull_mask: u32, origin: Vec3, tmin: f32, direction: Vec3, tmax: f32) -> Option<RayQueryHit> {
-    #[cfg(target_arch = "spirv")]
-    {
-        let traversal = RayQueryTraversal::new(tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
-        while traversal.proceed() {
-            if traversal.candidate() == CandidateIntersection::Triangle {
-                traversal.confirm();
-                return traversal.closest_hit();
-            }
-        }
-        traversal.closest_hit()
-    }
-    #[cfg(not(target_arch = "spirv"))]
-    {
-        let _ = (tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
-        unimplemented!()
-    }
-}
-
-#[inline]
-pub fn ray_visibility(tlas: &AccelerationStructure, ray_flags: RayFlags, cull_mask: u32, origin: Vec3, tmin: f32, direction: Vec3, tmax: f32) -> bool {
-    #[cfg(target_arch = "spirv")]
-    {
-        let traversal = RayQueryTraversal::new(tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
-        while traversal.proceed() {
-            if traversal.candidate() == CandidateIntersection::Triangle {
-                traversal.confirm();
-                traversal.terminate();
-                return false;
-            }
-        }
-        traversal.closest_hit().is_none()
-    }
-    #[cfg(not(target_arch = "spirv"))]
-    {
-        let _ = (tlas, ray_flags, cull_mask, origin, tmin, direction, tmax);
-        unimplemented!()
     }
 }

@@ -1,4 +1,7 @@
-use sgpu_shaders::{BufferId, Read, ReadOnlyBuffer, StorageImageId, TlasId, Write, get_rw_2d_f, ray_any, ray_closest, ray_visibility};
+use sgpu_shaders::{
+    BufferId, Read, ReadOnlyBuffer, StorageImageId, TlasId, Write, get_rw_2d_f,
+    ray_query::{ray_any, ray_closest, ray_visibility},
+};
 use spirv_std::{ray_tracing::RayFlags, spirv};
 
 use glam::{UVec2, UVec3, Vec2, Vec3, Vec4};
