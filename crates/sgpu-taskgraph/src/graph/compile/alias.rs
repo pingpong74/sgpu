@@ -71,13 +71,9 @@ pub(crate) fn build_alias_plan(pool: &ResourcePool, timelines: &[Timeline]) -> R
         heaps.push(Heap {
             alias_grps: lanes
                 .into_iter()
-                .map(|lives| {
-                    let image_count = lives.iter().filter(|life| matches!(life.member, HeapMember::Image(_))).count();
-
-                    AliasGroup {
-                        aliased: image_count >= 2,
-                        members: lives.into_iter().map(|life| life.member).collect(),
-                    }
+                .map(|lives| AliasGroup {
+                    aliased: lives.len() >= 2,
+                    members: lives.into_iter().map(|life| life.member).collect(),
                 })
                 .collect(),
         });

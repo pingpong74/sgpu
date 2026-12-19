@@ -85,6 +85,8 @@ impl Barriers {
 #[derive(Debug)]
 pub(crate) struct SubmitPlan {
     pub(crate) submits: [Vec<SubmitBatch>; 3],
+    /// A valid drain order, computed once at compile time.
+    pub(crate) order: Vec<SubmitId>,
 }
 
 /// Everything that must be applied to one schedule cell before its nodes run.
@@ -346,7 +348,11 @@ fn conflicting_views(src: &AccessGroup, dst: &AccessGroup) -> Vec<(ImageViewRef,
 
     for access in &dst.accesses {
         let needed = src.accesses.iter().any(|previous| ranges_overlap(previous.range, access.range) && access_conflicts(previous.access, access.access));
-        if needed && !views.iter().any(|(view, range)| *view == access.view || range_contains(*range, access.range)) {
+        // A whole-image range covers every later range; an equal or wider
+        // range already produces the barrier. Two disjoint ranges on the
+        // same view must both be kept.
+        let covered = views.iter().any(|(_, range)| range.is_none() || *range == access.range || range_contains(*range, access.range));
+        if needed && !covered {
             views.push((access.view, access.range));
         }
     }
@@ -467,8 +473,51 @@ fn attach_sync(submits: &mut [Vec<SubmitBatch>; 3], submit_of: &[[Option<usize>;
 
 pub(crate) fn build_submit_plan<'g, R, D>(timelines: &[Timeline], schedule: &Schedule, nodes: &[NodeDeclaration<'g, R, D>]) -> Result<SubmitPlan, GraphError> {
     let cells = derive(timelines, schedule.batches.len())?;
+    let submits = build_submits(schedule, nodes, cells);
+    let order = drain_order(&submits);
 
     Ok(SubmitPlan {
-        submits: build_submits(schedule, nodes, cells),
+        submits,
+        order,
     })
+}
+
+/// Orders the submits once, so executing a frame only walks a flat list.
+fn drain_order(submits: &[Vec<SubmitBatch>; 3]) -> Vec<SubmitId> {
+    let mut in_degree: [Vec<usize>; 3] = std::array::from_fn(|queue| vec![0; submits[queue].len()]);
+    for column in submits {
+        for submit in column {
+            for signal in &submit.signals {
+                in_degree[signal.queue][signal.index] += 1;
+            }
+        }
+    }
+
+    let mut ready: Vec<SubmitId> = Vec::new();
+    for (queue, degrees) in in_degree.iter().enumerate() {
+        for (index, degree) in degrees.iter().enumerate() {
+            if *degree == 0 {
+                ready.push(SubmitId {
+                    queue,
+                    index,
+                });
+            }
+        }
+    }
+
+    let mut order = Vec::with_capacity(ready.len());
+    while let Some(id) = ready.pop() {
+        order.push(id);
+
+        for &signal in &submits[id.queue][id.index].signals {
+            let degree = &mut in_degree[signal.queue][signal.index];
+            *degree -= 1;
+            if *degree == 0 {
+                ready.push(signal);
+            }
+        }
+    }
+
+    debug_assert_eq!(order.len(), submits.iter().map(Vec::len).sum::<usize>(), "plan must be acyclic: every submit drains");
+    order
 }

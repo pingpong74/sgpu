@@ -32,6 +32,7 @@ pub(crate) struct InnerImageView {
     pub(crate) view: vk::ImageView,
     pub(crate) image: vk::Image,
     pub(crate) subresources: vk::ImageSubresourceRange,
+    pub(crate) usage: ImageUsage,
 }
 
 pub(crate) struct InnerImage {

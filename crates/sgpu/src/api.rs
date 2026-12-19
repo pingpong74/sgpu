@@ -1,5 +1,5 @@
 use crate::{
-    ComputePipeline,
+    ComputePipeline, SgpuError,
     backend::{Context, InnerSwapchain, Surface},
     commands::{CommandBuffer, QueueType},
     pipeline::{RasterizationPipeline, RasterizationPipelineDescription, ShaderModule},
@@ -19,6 +19,7 @@ pub struct SgpuInititizationInfo {
     pub mesh_shaders: bool,
     pub atomic_float_operations: bool,
     pub ray_tracing: bool,
+    pub enable_pipeline_cache: bool,
 }
 
 impl SgpuInititizationInfo {
@@ -34,19 +35,40 @@ impl Default for SgpuInititizationInfo {
     fn default() -> Self {
         Self {
             app_name: "Default",
-            enable_validation_layers: true,
-            enable_sync_validation: true,
+            enable_validation_layers: false,
+            enable_sync_validation: false,
             window_handle: None,
             mesh_shaders: false,
             atomic_float_operations: false,
             ray_tracing: false,
+            enable_pipeline_cache: false,
         }
     }
 }
 
+impl SgpuInititizationInfo {
+    pub fn with_pipeline_cache(mut self, enable: bool) -> Self {
+        self.enable_pipeline_cache = enable;
+        self
+    }
+}
+
 /// Main function, needs to be called before everythign else
-pub fn sgpu_init(init_info: &SgpuInititizationInfo) {
-    let _ = crate::CONTEXT.set(Context::new(init_info));
+pub fn sgpu_init(init_info: &SgpuInititizationInfo) -> Result<(), SgpuError> {
+    crate::CONTEXT.set(Context::new(init_info)).map_err(|_| SgpuError::invalid("sgpu is already initialized"))
+}
+
+/// Serialized pipeline-cache bytes for the current device, or `None` when the
+/// pipeline cache is disabled (see [`SgpuInititizationInfo::enable_pipeline_cache`]).
+pub fn pipeline_cache_data() -> Option<Vec<u8>> {
+    crate::CONTEXT.get().and_then(|ctx| ctx.pipeline_cache_data())
+}
+
+/// Merge serialized pipeline-cache bytes produced by a previous run. Returns
+/// an error when the pipeline cache is disabled or Vulkan rejects the data.
+pub fn merge_pipeline_cache_data(data: &[u8]) -> Result<(), SgpuError> {
+    let ctx = crate::CONTEXT.get().ok_or(SgpuError::NotInitialized)?;
+    Ok(ctx.merge_pipeline_cache_data(data)?)
 }
 
 pub fn create_buffer(buffer_desc: &BufferDescription) -> Buffer {
@@ -61,6 +83,9 @@ pub fn buffer_as_slice_mut<T>(buffer: &Buffer) -> &mut [T] {
     crate::CONTEXT.get().expect("Not initialized").as_mut_slice(buffer)
 }
 
+/// Destroy a buffer immediately. The GPU must not still be using it; record
+/// [`CommandBuffer::destroy_buffer`] instead to defer destruction until a
+/// submission completes.
 pub fn destroy_buffer(buffer: Buffer) {
     crate::CONTEXT.get().expect("Not initialized").destroy_buffer(buffer);
 }
@@ -85,10 +110,16 @@ pub unsafe fn create_pooled_resources(plan: &PooledResourceDescription<'_>) -> (
     crate::CONTEXT.get().expect("Not initialized").create_pooled_resources(plan)
 }
 
+/// Destroy an image and its default view immediately. The GPU must not still
+/// be using it; record [`CommandBuffer::destroy_image`] instead to defer
+/// destruction until a submission completes.
 pub fn destroy_image(image: Image) {
     crate::CONTEXT.get().expect("Not initialized").destroy_image(image);
 }
 
+/// Destroy an image view immediately. The GPU must not still be using it;
+/// record [`CommandBuffer::destroy_image_view`] instead to defer destruction
+/// until a submission completes.
 pub fn destroy_image_view(image_view: ImageView) {
     crate::CONTEXT.get().expect("Not initialized").destroy_image_view(image_view);
 }
@@ -97,14 +128,18 @@ pub fn create_sampler(sampler_desc: &SamplerDescription) -> Sampler {
     crate::CONTEXT.get().expect("Not initialized").create_sampler(sampler_desc)
 }
 
+/// Destroy a sampler immediately. The GPU must not still be using it.
 pub fn destroy_sampler(sampler: Sampler) {
     crate::CONTEXT.get().expect("Not initialized").destroy_sampler(sampler);
 }
 
+/// Destroy a rasterization pipeline immediately. The GPU must not still be
+/// using it.
 pub fn destroy_rasterization_pipeline(pipeline: RasterizationPipeline) {
     crate::CONTEXT.get().expect("Not initialized").destroy_pipeline(pipeline.handle);
 }
 
+/// Destroy a compute pipeline immediately. The GPU must not still be using it.
 pub fn destroy_compute_pipeline(pipeline: ComputePipeline) {
     crate::CONTEXT.get().expect("Not initialized").destroy_pipeline(pipeline.handle);
 }
@@ -174,10 +209,16 @@ pub fn create_tlas(desc: &TlasDescription) -> Tlas {
     crate::CONTEXT.get().expect("Not initialized").create_tlas(desc)
 }
 
+/// Destroy a BLAS immediately. The GPU must not still be using it; record
+/// [`CommandBuffer::destroy_blas`] instead to defer destruction until a
+/// submission completes.
 pub fn destroy_blas(blas: Blas) {
     crate::CONTEXT.get().expect("Not initialized").destroy_blas(blas);
 }
 
+/// Destroy a TLAS immediately. The GPU must not still be using it; record
+/// [`CommandBuffer::destroy_tlas`] instead to defer destruction until a
+/// submission completes.
 pub fn destroy_tlas(tlas: Tlas) {
     crate::CONTEXT.get().expect("Not initialized").destroy_tlas(tlas);
 }

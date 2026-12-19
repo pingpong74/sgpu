@@ -1,5 +1,5 @@
 use crate::{
-    backend::{Context, Device},
+    backend::{CommandBufferAllocation, Context, Device},
     commands::rendering_recorder::*,
     swapchain::AcquiredImage,
     *,
@@ -203,6 +203,8 @@ impl Default for RenderingAttachment {
             image_view: ImageView {
                 raw: ash::vk::ImageView::null(),
                 id: DefaultKey::null(),
+                sampled_index: u32::MAX,
+                storage_index: u32::MAX,
             },
             resolve_image_view: None,
             load_op: LoadOp::Clear,
@@ -268,9 +270,69 @@ pub struct BufferCopyRegion {
 pub struct CommandBuffer {
     pub(crate) handle: vk::CommandBuffer,
     pub(crate) queue: QueueType,
-    pub(crate) pool_idx: usize,
+    pub(crate) cmd_alloc_info: CommandBufferAllocation,
     pub(crate) waits: SmallVec<[vk::SemaphoreSubmitInfo<'static>; 3]>,
     pub(crate) ctx: &'static Context,
+    pub(crate) thread_id: std::thread::ThreadId,
+    // (present semaphore signal, swapchain acquire fence, present state)
+    pub(crate) present: Option<(vk::Semaphore, vk::Fence, usize)>,
+    pub(crate) deferred_destroys: std::sync::Mutex<Vec<crate::backend::DeferredDestroy>>,
+    pub(crate) submitted: std::sync::atomic::AtomicBool, // this is used in drop incase the buffer is never submitted
+}
+
+impl CommandBuffer {
+    pub(crate) fn mark_submitted(&self) {
+        self.submitted.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn take_deferred_destroys(&self) -> Vec<crate::backend::DeferredDestroy> {
+        std::mem::take(&mut *self.deferred_destroys.lock().unwrap())
+    }
+
+    fn push_deferred(&mut self, action: crate::backend::DeferredDestroy) {
+        self.deferred_destroys.get_mut().unwrap().push(action);
+    }
+
+    pub fn destroy_buffer(&mut self, buffer: Buffer) {
+        let action = self.ctx.detach_buffer(buffer);
+        self.push_deferred(action);
+    }
+
+    pub fn destroy_image(&mut self, image: Image) {
+        if let Some(action) = self.ctx.detach_image_default_view(image) {
+            self.push_deferred(action);
+        }
+        let action = self.ctx.detach_image(image);
+        self.push_deferred(action);
+    }
+
+    pub fn destroy_image_view(&mut self, image_view: ImageView) {
+        if let Some(action) = self.ctx.detach_image_view(image_view) {
+            self.push_deferred(action);
+        }
+    }
+
+    pub fn destroy_blas(&mut self, blas: Blas) {
+        let action = self.ctx.detach_acceleration_structure(blas.id, None);
+        self.push_deferred(action);
+    }
+
+    pub fn destroy_tlas(&mut self, tlas: Tlas) {
+        let action = self.ctx.detach_acceleration_structure(tlas.id, Some(tlas.descriptor_index));
+        self.push_deferred(action);
+    }
+}
+
+impl Drop for CommandBuffer {
+    fn drop(&mut self) {
+        if !self.submitted.load(std::sync::atomic::Ordering::Acquire) {
+            let deferred = std::mem::take(&mut *self.deferred_destroys.get_mut().unwrap());
+            for action in deferred {
+                self.ctx.destroy_deferred(action);
+            }
+            self.ctx.release_unsubmitted(self.thread_id, self.queue, self.cmd_alloc_info);
+        }
+    }
 }
 
 impl CommandBuffer {
@@ -302,6 +364,13 @@ impl CommandBuffer {
             stage_mask: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             ..Default::default()
         });
+    }
+
+    /// Attach the acquired image's present signal and acquire-slot fence to
+    /// this command buffer's submit. The terminal command buffer of a frame
+    /// must call this before submission; `Swapchain::present` fails otherwise.
+    pub fn signal_present_on_submit(&mut self, image: &AcquiredImage) {
+        self.present = Some((image.present_semaphore, image.present_fence, image.present_state as usize));
     }
 
     pub fn wait_for(&mut self, counter: Counter, stage: PipelineStage) {
@@ -455,7 +524,7 @@ impl CommandBuffer {
         }
     }
 
-    pub fn build_tlas(&mut self, mode: TlasBuild, instances: Buffer, scratch: Buffer) {
+    pub fn build_tlas(&mut self, mode: TlasBuild, instances: Buffer, instance_count: u32, scratch: Buffer) {
         let ctx = self.ctx;
         let dst = mode.dst();
         let (flags, max_instances) = {
@@ -464,10 +533,10 @@ impl CommandBuffer {
             (inner.flags, inner.max_instances.expect("Not a Tlas"))
         };
 
-        assert!(instances.size % BLAS_INSTANCE_SIZE == 0, "TLAS instance buffer of {} bytes ends in a partial {} byte instance record", instances.size, BLAS_INSTANCE_SIZE);
-        let instance_count = u32::try_from(instances.size / BLAS_INSTANCE_SIZE).expect("A TLAS holds at most u32::MAX instances");
         assert!(instance_count > 0, "A TLAS needs at least one instance");
-        assert!(instance_count <= max_instances, "TLAS was sized for {} instances, its buffer holds {}", max_instances, instance_count);
+        assert!(instance_count <= max_instances, "TLAS was sized for {max_instances} instances, build requested {instance_count}");
+        let needed = u64::from(instance_count).checked_mul(BLAS_INSTANCE_SIZE).expect("TLAS instance buffer size overflows u64");
+        assert!(needed <= instances.size, "TLAS build needs {needed} bytes for {instance_count} instances, instance buffer holds {}", instances.size);
 
         let (geometry, range) = Device::tlas_geometry_vk(instances.device_address, instance_count);
         let geometries = [geometry];

@@ -1,7 +1,7 @@
 use ash::vk;
 use smallvec::SmallVec;
 
-use crate::{ImageView, backend::Context, commands::CommandBuffer};
+use crate::{ImageView, commands::CommandBuffer};
 
 /// AccessType, maps to vk::AccessFlags2
 /// Used an enum so Image Layout's can be inffered
@@ -500,7 +500,10 @@ impl CommandBuffer {
 
     pub fn image_barrier(&mut self, barrier: &ImageBarrier) {
         let ctx = self.ctx;
-        let vk_barrier = build_image_barrier(ctx, barrier);
+        let image_views = ctx.image_views.read().unwrap();
+        let inner_view = image_views.get(barrier.view.id).unwrap();
+        let vk_barrier = build_image_barrier(barrier, inner_view.image, inner_view.subresources);
+        drop(image_views);
 
         unsafe {
             ctx.device.handle.cmd_pipeline_barrier2(self.handle, &vk::DependencyInfo::default().image_memory_barriers(std::slice::from_ref(&vk_barrier)));
@@ -509,7 +512,16 @@ impl CommandBuffer {
 
     pub fn barriers(&mut self, global: Option<&GlobalBarrier>, images: &[ImageBarrier]) {
         let ctx = self.ctx;
-        let img_barriers: SmallVec<[vk::ImageMemoryBarrier2; 8]> = images.iter().map(|b| build_image_barrier(ctx, b)).collect();
+        let img_barriers: SmallVec<[vk::ImageMemoryBarrier2; 8]> = {
+            let image_views = ctx.image_views.read().unwrap();
+            images
+                .iter()
+                .map(|b| {
+                    let inner_view = image_views.get(b.view.id).unwrap();
+                    build_image_barrier(b, inner_view.image, inner_view.subresources)
+                })
+                .collect()
+        };
 
         let memory_barrier = global.map(|g| {
             let (src_stage, dst_stage, src_access, dst_access) = fold_accesses(g.previous_accesses, g.next_accesses);
@@ -545,10 +557,7 @@ fn fold_accesses(previous: &[AccessType], next: &[AccessType]) -> (vk::PipelineS
     for &next in next {
         let info = next.info();
         dst_stage |= info.stage;
-        // WAR — no availability op means no visibility op needed either
-        if !src_access.is_empty() {
-            dst_access |= info.access;
-        }
+        dst_access |= info.access;
     }
 
     if src_stage.is_empty() {
@@ -561,10 +570,7 @@ fn fold_accesses(previous: &[AccessType], next: &[AccessType]) -> (vk::PipelineS
     (src_stage, dst_stage, src_access, dst_access)
 }
 
-fn build_image_barrier(ctx: &Context, barrier: &ImageBarrier) -> vk::ImageMemoryBarrier2<'static> {
-    let image_views = ctx.image_views.read().unwrap();
-    let inner_view = image_views.get(barrier.view.id).unwrap();
-
+fn build_image_barrier(barrier: &ImageBarrier, image: vk::Image, subresources: vk::ImageSubresourceRange) -> vk::ImageMemoryBarrier2<'static> {
     let mut src_stage = vk::PipelineStageFlags2::empty();
     let mut dst_stage = vk::PipelineStageFlags2::empty();
     let mut src_access = vk::AccessFlags2::empty();
@@ -579,17 +585,21 @@ fn build_image_barrier(ctx: &Context, barrier: &ImageBarrier) -> vk::ImageMemory
             src_access |= info.access;
         }
         if !barrier.discard_contents {
-            old_layout = barrier.previous_layout.resolve(&info, prev == AccessType::Present);
+            let resolved = barrier.previous_layout.resolve(&info, prev == AccessType::Present);
+            if resolved != vk::ImageLayout::UNDEFINED {
+                old_layout = resolved;
+            }
         }
     }
 
     for &next in barrier.next_accesses {
         let info = next.info();
         dst_stage |= info.stage;
-        if !src_access.is_empty() {
-            dst_access |= info.access;
+        dst_access |= info.access;
+        let resolved = barrier.next_layout.resolve(&info, next == AccessType::Present);
+        if resolved != vk::ImageLayout::UNDEFINED {
+            new_layout = resolved;
         }
-        new_layout = barrier.next_layout.resolve(&info, next == AccessType::Present);
     }
 
     if src_stage.is_empty() {
@@ -608,6 +618,6 @@ fn build_image_barrier(ctx: &Context, barrier: &ImageBarrier) -> vk::ImageMemory
         .new_layout(new_layout)
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(inner_view.image)
-        .subresource_range(inner_view.subresources)
+        .image(image)
+        .subresource_range(subresources)
 }

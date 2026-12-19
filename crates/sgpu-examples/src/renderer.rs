@@ -175,7 +175,7 @@ struct App {
 
 impl Application for App {
     fn new(window: &winit::window::Window) -> Self {
-        sgpu_init(&SgpuInititizationInfo::default_from_window(window));
+        let _ = sgpu_init(&SgpuInititizationInfo::default_from_window(window));
 
         let size = window.inner_size();
         let swapchain = create_swapchain(
@@ -185,6 +185,7 @@ impl Application for App {
                 frames_in_flight: 3,
                 width: size.width,
                 height: size.height,
+                ..Default::default()
             },
         );
 
@@ -300,6 +301,10 @@ impl Application for App {
 
     fn render(&mut self, window: &winit::window::Window, _dt: Duration, time: Duration) {
         let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+
         let aspect = size.width as f32 / size.height.max(1) as f32;
 
         let rotation = Mat4::from_rotation_y(time.as_secs_f32() * 0.7) * Mat4::from_rotation_x(time.as_secs_f32() * 0.4);
@@ -307,11 +312,18 @@ impl Application for App {
         let projection = rh::proj::vulkan::perspective(45.0_f32.to_radians(), aspect, 0.1, 100.0);
         let mvp = projection * view * rotation;
 
-        let acquired = self.swapchain.acquire_image();
+        let acquired = match self.swapchain.acquire_image() {
+            Ok(image) => image,
+            Err(SwapchainError::OutOfDate | SwapchainError::Suboptimal) => {
+                self.resize(size.width, size.height);
+                return;
+            }
+            Err(error) => panic!("Failed to acquire swapchain image: {error}"),
+        };
 
         self.graph.set_image(self.res.swapchain, acquired.image());
 
-        let counter = self.graph.execute(
+        let _ = self.graph.execute(
             &Frame {
                 extent: Extent2D {
                     width: size.width,
@@ -323,12 +335,22 @@ impl Application for App {
             &[],
         );
 
-        self.swapchain.present(&acquired, counter);
+        match self.swapchain.present(&acquired) {
+            Ok(()) if !acquired.is_suboptimal() => {}
+            Ok(()) | Err(SwapchainError::OutOfDate | SwapchainError::Suboptimal) => {
+                self.resize(size.width, size.height);
+            }
+            Err(error) => panic!("Failed to present swapchain image: {error}"),
+        }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        self.swapchain.resize(width, height);
+        if width == 0 || height == 0 {
+            return;
+        }
+
         self.graph.resize(width, height);
+        self.swapchain.resize(width, height);
     }
 }
 

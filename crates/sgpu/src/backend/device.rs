@@ -4,12 +4,12 @@ use std::{
 };
 
 use crate::{
-    AccelerationStructureBuildSizes, BlasBuildSizesDescription, Buffer, BufferDescription, ComputePipeline, ImageDescription, ImageViewDescription, MemoryType, SamplerDescription, TlasBuildSizesDescription,
+    AccelerationStructureBuildSizes, BlasBuildSizesDescription, Buffer, BufferDescription, ComputePipeline, ImageDescription, ImageUsage, ImageViewDescription, MemoryType, SamplerDescription, TlasBuildSizesDescription,
     api::SgpuInititizationInfo,
     backend::{
         commands::{CommandPoolRing, Queue, Queues, ThreadCommandPools},
         context::Context,
-        descriptors::BindlessDescriptorSet,
+        descriptors::{BindlessDescriptorSet, BindlessLimits, query_bindless_limits},
         instance::Instance,
         physical_device::PhysicalDevice,
         resources::{AllocationSource, InnerAccelerationStructure, InnerBuffer, InnerImage, InnerImageView},
@@ -33,6 +33,8 @@ pub(crate) struct Device {
 
     pub(crate) acceleration_structure_funcs: Option<acceleration_structure::Device>,
     pub(crate) as_scratch_alignment: u64, // this is 1 when rt is disabled
+    pub(crate) pipeline_cache: Option<vk::PipelineCache>,
+    pub(crate) bindless_limits: BindlessLimits,
 }
 
 struct SpecializationData {
@@ -103,6 +105,26 @@ impl Device {
 
             dev.unwrap()
         };
+        let bindless_limits = query_bindless_limits(&instance.handle, physical_device.handle, sgpu_init_info.ray_tracing);
+
+        // Null descriptors let the bindless set clear retired slots (for
+        // example after a buffer or image is replaced on growth) without
+        // writing invalid null handles when the feature is enabled.
+        let mut robustness2_features = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true);
+        let null_descriptor_supported = {
+            let extension_supported = unsafe { instance.handle.enumerate_device_extension_properties(physical_device.handle) }.map(|properties| properties.iter().any(|property| unsafe { std::ffi::CStr::from_ptr(property.extension_name.as_ptr()) } == vk::EXT_ROBUSTNESS2_NAME)).unwrap_or(false);
+            if extension_supported {
+                let mut queried = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+                let mut query = vk::PhysicalDeviceFeatures2::default().push_next(&mut queried);
+                unsafe { instance.handle.get_physical_device_features2(physical_device.handle, &mut query) };
+                queried.null_descriptor == vk::TRUE
+            } else {
+                false
+            }
+        };
+        if null_descriptor_supported {
+            device_extensions.push(vk::EXT_ROBUSTNESS2_NAME.as_ptr());
+        }
 
         let unique_families = physical_device.queue_families.get_familes();
 
@@ -129,9 +151,6 @@ impl Device {
             .draw_indirect_count(true)
             .buffer_device_address(true)
             .timeline_semaphore(true)
-            // rust-gpu shaders emit device-scoped atomics under the Vulkan
-            // memory model (sgpu_shaders::interlocked_add) — both Vk12 bits
-            // are required by the module's declared capabilities.
             .vulkan_memory_model(true)
             .vulkan_memory_model_device_scope(true)
             .descriptor_indexing(true)
@@ -176,6 +195,10 @@ impl Device {
             features2 = features2.push_next(&mut float_atomic_features);
         }
 
+        if null_descriptor_supported {
+            features2 = features2.push_next(&mut robustness2_features);
+        }
+
         let create_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_infos).enabled_extension_names(&device_extensions).push_next(&mut features2);
 
         let dev = unsafe { instance.handle.create_device(physical_device.handle, &create_info, None).expect("Failed to create logical device") };
@@ -203,6 +226,12 @@ impl Device {
             1
         };
 
+        let pipeline_cache = if sgpu_init_info.enable_pipeline_cache {
+            unsafe { dev.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None).ok() }
+        } else {
+            None
+        };
+
         Device {
             queue_families: unique_families,
             handle: dev,
@@ -211,13 +240,26 @@ impl Device {
             timestamp_period,
             acceleration_structure_funcs,
             as_scratch_alignment,
+            pipeline_cache,
+            bindless_limits,
         }
+    }
+
+    /// The queue family each logical queue type maps to, in `Graphics,
+    /// Compute, Transfer` order. Aliased types share one family.
+    fn queue_families_by_type(&self) -> [Option<u32>; 3] {
+        let qf = &self.physical_device.queue_families;
+        [
+            qf.graphics,
+            qf.compute,
+            qf.transfer,
+        ]
     }
 
     pub(crate) fn get_queues(&self) -> Queues {
         // Graphics, Compute, Transfer
         let mut queue_type_to_queue: [usize; 3] = [0; 3];
-        let mut queue_families: SmallVec<[u32; 3]> = smallvec![];
+        let mut families: SmallVec<[u32; 3]> = smallvec![];
         let mut queues: SmallVec<[Queue; 3]> = smallvec![];
 
         let create_queue = |family: u32, queue_type: QueueType| unsafe {
@@ -238,26 +280,18 @@ impl Device {
             }
         };
 
-        let mut len = 0;
-
-        if let Some(graphics_family) = self.physical_device.queue_families.graphics {
-            queue_type_to_queue[0] = len;
-            queue_families.push(graphics_family);
-            queues.push(create_queue(graphics_family, QueueType::Graphics));
-            len += 1;
-        }
-
-        if let Some(compute_family) = self.physical_device.queue_families.compute {
-            queue_type_to_queue[1] = len;
-            queue_families.push(compute_family);
-            queues.push(create_queue(compute_family, QueueType::Compute));
-            len += 1;
-        }
-
-        if let Some(transfer_family) = self.physical_device.queue_families.transfer {
-            queue_type_to_queue[2] = len;
-            queue_families.push(transfer_family);
-            queues.push(create_queue(transfer_family, QueueType::Transfer));
+        for (ty, family) in self.queue_families_by_type().into_iter().enumerate() {
+            let Some(family) = family else {
+                continue;
+            };
+            if let Some(index) = families.iter().position(|&existing| existing == family) {
+                queue_type_to_queue[ty] = index;
+                continue;
+            }
+            let index = queues.len();
+            families.push(family);
+            queues.push(create_queue(family, QueueType::QUEUE_TYPES[ty]));
+            queue_type_to_queue[ty] = index;
         }
 
         Queues {
@@ -270,24 +304,20 @@ impl Device {
         // Graphics, Compute, Transfer
         let mut queue_type_to_queue: [usize; 3] = [0; 3];
         let mut rings: SmallVec<[CommandPoolRing; 3]> = smallvec![];
+        let mut families: SmallVec<[u32; 3]> = smallvec![];
 
-        let mut len = 0;
-
-        if let Some(graphics_family) = self.physical_device.queue_families.graphics {
-            queue_type_to_queue[0] = len;
-            rings.push(CommandPoolRing::new(QueueType::Graphics, graphics_family, 3, ctx));
-            len += 1;
-        }
-
-        if let Some(compute_family) = self.physical_device.queue_families.compute {
-            queue_type_to_queue[1] = len;
-            rings.push(CommandPoolRing::new(QueueType::Compute, compute_family, 3, ctx));
-            len += 1;
-        }
-
-        if let Some(transfer_family) = self.physical_device.queue_families.transfer {
-            queue_type_to_queue[2] = len;
-            rings.push(CommandPoolRing::new(QueueType::Transfer, transfer_family, 3, ctx));
+        for (ty, family) in self.queue_families_by_type().into_iter().enumerate() {
+            let Some(family) = family else {
+                continue;
+            };
+            if let Some(index) = families.iter().position(|&existing| existing == family) {
+                queue_type_to_queue[ty] = index;
+                continue;
+            }
+            let index = rings.len();
+            families.push(family);
+            rings.push(CommandPoolRing::new(QueueType::QUEUE_TYPES[ty], family, 3, ctx));
+            queue_type_to_queue[ty] = index;
         }
 
         ThreadCommandPools {
@@ -297,13 +327,13 @@ impl Device {
     }
 
     fn buffer_create_info(&self, desc: &BufferDescription) -> vk::BufferCreateInfo<'_> {
-        let sharing_mode = if self.queue_families.len() == 1 {
-            vk::SharingMode::EXCLUSIVE
+        let (sharing_mode, families): (_, &[u32]) = if self.queue_families.len() > 1 {
+            (vk::SharingMode::CONCURRENT, &self.queue_families)
         } else {
-            vk::SharingMode::CONCURRENT
+            (vk::SharingMode::EXCLUSIVE, &[])
         };
 
-        vk::BufferCreateInfo::default().usage(desc.usage.to_vk() | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS).size(desc.size).sharing_mode(sharing_mode).queue_family_indices(&self.queue_families)
+        vk::BufferCreateInfo::default().usage(desc.usage.to_vk() | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS).size(desc.size).sharing_mode(sharing_mode).queue_family_indices(families)
     }
 
     pub(crate) fn create_buffer(&self, desc: &BufferDescription) -> InnerBuffer {
@@ -361,10 +391,10 @@ impl Device {
     }
 
     fn image_create_info(&self, desc: &ImageDescription, alias: bool) -> vk::ImageCreateInfo<'_> {
-        let sharing_mode = if self.queue_families.len() == 1 {
-            vk::SharingMode::EXCLUSIVE
+        let (sharing_mode, families): (_, &[u32]) = if self.queue_families.len() > 1 {
+            (vk::SharingMode::CONCURRENT, &self.queue_families)
         } else {
-            vk::SharingMode::CONCURRENT
+            (vk::SharingMode::EXCLUSIVE, &[])
         };
 
         let mut create_flags = desc.create_flags.to_vk();
@@ -384,7 +414,7 @@ impl Device {
             .samples(desc.samples.to_vk())
             .tiling(vk::ImageTiling::OPTIMAL)
             .sharing_mode(sharing_mode)
-            .queue_family_indices(&self.queue_families)
+            .queue_family_indices(families)
     }
 
     pub(crate) fn create_image(&self, desc: &ImageDescription) -> InnerImage {
@@ -399,7 +429,7 @@ impl Device {
             name: "o",
             requirements: memory_requirements,
             location: desc.memory_type.to_vk(),
-            linear: true,
+            linear: false,
             allocation_scheme: AllocationScheme::GpuAllocatorManaged,
         };
 
@@ -417,7 +447,7 @@ impl Device {
         }
     }
 
-    pub(crate) fn create_image_view(&self, image: &InnerImage, desc: &ImageViewDescription) -> InnerImageView {
+    pub(crate) fn create_image_view(&self, image: &InnerImage, desc: &ImageViewDescription, usage: ImageUsage) -> InnerImageView {
         let subresources = desc.subresources.resolved_for(image.format);
 
         let image_view_create_info = vk::ImageViewCreateInfo::default()
@@ -438,6 +468,7 @@ impl Device {
             view,
             image: image.image,
             subresources: subresources.to_vk_subresource_range(),
+            usage,
         }
     }
 
@@ -554,9 +585,15 @@ impl Device {
         }
     }
 
+    pub(crate) fn destroy_pipeline(&self, pipeline: vk::Pipeline) {
+        unsafe {
+            self.handle.destroy_pipeline(pipeline, None);
+        }
+    }
+
     #[inline]
     pub(crate) fn create_command_pool(&self, queue_family_index: u32) -> vk::CommandPool {
-        unsafe { self.handle.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(queue_family_index), None).expect("Failed to create command pool") }
+        unsafe { self.handle.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(queue_family_index).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).expect("Failed to create command pool") }
     }
 
     #[inline]
@@ -579,10 +616,11 @@ impl Device {
         }
     }
 
-    pub(crate) fn get_query_results_u64(&self, pool: vk::QueryPool, first_query: u32, data: &mut [u64]) {
-        unsafe {
-            self.handle.get_query_pool_results(pool, first_query, data, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).expect("Failed to get query pool results");
-        }
+    /// Non-blocking query read. Returns `VK_NOT_READY` while the results are
+    /// not available yet.
+    pub(crate) fn get_query_results_u64(&self, pool: vk::QueryPool, first_query: u32, data: &mut [u64]) -> Result<(), vk::Result> {
+        let flags = vk::QueryResultFlags::TYPE_64;
+        unsafe { self.handle.get_query_pool_results(pool, first_query, data, flags) }
     }
 
     pub(crate) fn create_raster_pipeline(&self, layout: &BindlessDescriptorSet, desc: &RasterizationPipelineDescription) -> RasterizationPipeline {
@@ -653,7 +691,8 @@ impl Device {
             .layout(layout.pipeline_layout)
             .push_next(&mut rendering_info);
 
-        let handle = unsafe { self.handle.create_graphics_pipelines(vk::PipelineCache::null(), std::slice::from_ref(&create_info), None).expect("raster pipeline creation failed")[0] };
+        let cache = self.pipeline_cache.unwrap_or(vk::PipelineCache::null());
+        let handle = unsafe { self.handle.create_graphics_pipelines(cache, std::slice::from_ref(&create_info), None).expect("raster pipeline creation failed")[0] };
 
         unsafe {
             self.handle.destroy_shader_module(vert, None);
@@ -690,7 +729,8 @@ impl Device {
 
         let pipeline_info = [vk::ComputePipelineCreateInfo::default().layout(layout.pipeline_layout).stage(shader_stage_info)];
 
-        let pipeline = unsafe { self.handle.create_compute_pipelines(vk::PipelineCache::null(), &pipeline_info, None).expect("Failed to create compute pipeline") }[0];
+        let cache = self.pipeline_cache.unwrap_or(vk::PipelineCache::null());
+        let pipeline = unsafe { self.handle.create_compute_pipelines(cache, &pipeline_info, None).expect("Failed to create compute pipeline") }[0];
 
         unsafe {
             self.handle.destroy_shader_module(shader, None);
@@ -707,8 +747,45 @@ impl Device {
         }
     }
 
+    /// Serialized pipeline-cache blob, or `None` when the cache is disabled.
+    pub(crate) fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
+        let cache = self.pipeline_cache?;
+        unsafe {
+            let mut size = 0usize;
+            let mut result = (self.handle.fp_v1_0().get_pipeline_cache_data)(self.handle.handle(), cache, &mut size, std::ptr::null_mut());
+            if result != vk::Result::SUCCESS {
+                return None;
+            }
+            let mut data = vec![0u8; size];
+            result = (self.handle.fp_v1_0().get_pipeline_cache_data)(self.handle.handle(), cache, &mut size, data.as_mut_ptr().cast());
+            if result != vk::Result::SUCCESS {
+                return None;
+            }
+            data.truncate(size);
+            Some(data)
+        }
+    }
+
+    /// Merge a serialized pipeline cache produced by a previous run.
+    pub(crate) fn merge_pipeline_cache_data(&self, data: &[u8]) -> Result<(), vk::Result> {
+        let Some(cache) = self.pipeline_cache else {
+            return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+        };
+        if data.is_empty() {
+            return Ok(());
+        }
+        let create_info = vk::PipelineCacheCreateInfo::default().initial_data(data);
+        let other = unsafe { self.handle.create_pipeline_cache(&create_info, None)? };
+        let result = unsafe { self.handle.merge_pipeline_caches(cache, &[other]) };
+        unsafe { self.handle.destroy_pipeline_cache(other, None) };
+        result
+    }
+
     pub(crate) fn cleanup(&mut self) {
         unsafe {
+            if let Some(cache) = self.pipeline_cache.take() {
+                self.handle.destroy_pipeline_cache(cache, None);
+            }
             ManuallyDrop::drop(&mut self.allocator);
             self.handle.destroy_device(None);
         }

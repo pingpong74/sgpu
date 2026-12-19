@@ -102,7 +102,7 @@ impl Node<Res, Frame> for Refit {
                 dst: tlas,
             }
         };
-        ctx.cmd().build_tlas(mode, instances, scratch);
+        ctx.cmd().build_tlas(mode, instances, INSTANCE_COUNT as u32, scratch);
     }
 }
 
@@ -281,7 +281,7 @@ fn write_instances(buffer: &Buffer, records: &[BlasInstance]) {
 
 impl Application for App {
     fn new(window: &winit::window::Window) -> Self {
-        sgpu_init(&SgpuInititizationInfo {
+        let _ = sgpu_init(&SgpuInititizationInfo {
             ray_tracing: true,
             ..SgpuInititizationInfo::default_from_window(window)
         });
@@ -297,6 +297,7 @@ impl Application for App {
                 frames_in_flight: 2,
                 width: size.width,
                 height: size.height,
+                ..Default::default()
             },
         );
 
@@ -532,15 +533,26 @@ impl Application for App {
 
     fn render(&mut self, window: &winit::window::Window, _: Duration, time: Duration) {
         let size = window.inner_size();
-        let acquired = self.swapchain.acquire_image();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+
+        let acquired = match self.swapchain.acquire_image() {
+            Ok(image) => image,
+            Err(SwapchainError::OutOfDate | SwapchainError::Suboptimal) => {
+                self.resize(size.width, size.height);
+                return;
+            }
+            Err(error) => panic!("Failed to acquire swapchain image: {error}"),
+        };
 
         self.graph.set_image(self.res.swapchain, acquired.image());
 
-        let counter = self.graph.execute(
+        let _ = self.graph.execute(
             &Frame {
                 extent: Extent2D {
-                    width: size.width.max(1),
-                    height: size.height.max(1),
+                    width: size.width,
+                    height: size.height,
                 },
                 time: time.as_secs_f32(),
                 fresh_tlas: !self.tlas_built,
@@ -550,17 +562,25 @@ impl Application for App {
         );
         self.tlas_built = true;
 
-        self.swapchain.present(&acquired, counter);
+        match self.swapchain.present(&acquired) {
+            Ok(()) if !acquired.is_suboptimal() => {}
+            Ok(()) | Err(SwapchainError::OutOfDate | SwapchainError::Suboptimal) => {
+                self.resize(size.width, size.height);
+            }
+            Err(error) => panic!("Failed to present swapchain image: {error}"),
+        }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
-        self.swapchain.resize(width, height);
         if width == 0 || height == 0 {
             return;
         }
 
-        // The graph owns the HDR output image and follows along here.
+        // The graph owns the HDR output image and holds views of the old
+        // swapchain images; drop them before the swapchain destroys those
+        // images, then follow the new extent.
         self.graph.resize(width, height);
+        self.swapchain.resize(width, height);
     }
 }
 

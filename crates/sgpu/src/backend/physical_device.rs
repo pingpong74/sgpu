@@ -13,14 +13,17 @@ impl QueueFamilyIndices {
     pub(crate) fn get_familes(&self) -> SmallVec<[u32; 3]> {
         let mut families = smallvec![];
 
-        if let Some(f) = self.graphics {
-            families.push(f)
-        }
-        if let Some(f) = self.compute {
-            families.push(f)
-        }
-        if let Some(f) = self.transfer {
-            families.push(f)
+        for family in [
+            self.graphics,
+            self.compute,
+            self.transfer,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !families.contains(&family) {
+                families.push(family);
+            }
         }
 
         families
@@ -90,25 +93,51 @@ impl PhysicalDevice {
 
         let mut graphics = None;
         let mut compute = None;
+        let mut compute_fallback = None;
         let mut transfer = None;
+        let mut transfer_fallback = None;
 
         for (i, family) in queue_families.iter().enumerate() {
             let index = i as u32;
+            let flags = family.queue_flags;
 
             // Graphics queue.
-            if family.queue_flags.contains(ash::vk::QueueFlags::GRAPHICS) && graphics.is_none() {
+            if flags.contains(ash::vk::QueueFlags::GRAPHICS) && graphics.is_none() {
                 graphics = Some(index);
             }
 
             // Prefer dedicated compute.
-            if family.queue_flags.contains(ash::vk::QueueFlags::COMPUTE) && !family.queue_flags.contains(ash::vk::QueueFlags::GRAPHICS) && compute.is_none() {
-                compute = Some(index);
+            if flags.contains(ash::vk::QueueFlags::COMPUTE) && compute_fallback.is_none() {
+                compute_fallback = Some(index);
+                if !flags.contains(ash::vk::QueueFlags::GRAPHICS) {
+                    compute = Some(index);
+                }
             }
 
             // Prefer dedicated transfer.
-            if family.queue_flags.contains(ash::vk::QueueFlags::TRANSFER) && !family.queue_flags.contains(ash::vk::QueueFlags::GRAPHICS) && !family.queue_flags.contains(ash::vk::QueueFlags::COMPUTE) && transfer.is_none() {
-                transfer = Some(index);
+            if flags.contains(ash::vk::QueueFlags::TRANSFER) && transfer_fallback.is_none() {
+                transfer_fallback = Some(index);
+                if !flags.contains(ash::vk::QueueFlags::GRAPHICS) && !flags.contains(ash::vk::QueueFlags::COMPUTE) {
+                    transfer = Some(index);
+                }
             }
+        }
+
+        // Fall back to a general queue family when no dedicated family exists.
+        if compute.is_none() {
+            compute = graphics.filter(|&g| queue_families[g as usize].queue_flags.contains(ash::vk::QueueFlags::COMPUTE)).or(compute_fallback);
+        }
+        if transfer.is_none() {
+            transfer = graphics.filter(|&g| queue_families[g as usize].queue_flags.contains(ash::vk::QueueFlags::TRANSFER)).or(compute).or(transfer_fallback);
+        }
+
+        if graphics.is_none() {
+            // A device without a graphics family can still run compute work.
+            graphics = compute.or(transfer_fallback);
+        }
+
+        if graphics.is_none() {
+            return None;
         }
 
         Some(QueueFamilyIndices {

@@ -1,15 +1,16 @@
 use ash::vk::{self, FenceCreateFlags};
 use gpu_allocator::vulkan::Allocation;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::{
-    Counter, Format, Image, ImageUsage, ImageView, ImageViewDescription,
+    Format, Image, ImageUsage, ImageView, ImageViewDescription, QueueType,
     backend::{
         context::Context,
         instance::Instance,
         resources::{AllocationSource, InnerImage},
     },
-    swapchain::{AcquiredImage, SwapchainDescription},
+    swapchain::{AcquiredImage, CompositeAlpha, PresentMode, SwapchainDescription, SwapchainError},
 };
 
 pub(crate) struct SwapchainSupport {
@@ -103,9 +104,14 @@ pub(crate) struct InnerSwapchain {
     acquire_semaphores: Vec<vk::Semaphore>,
     present_semaphores: Vec<vk::Semaphore>,
     fences: Vec<vk::Fence>,
+    present_states: Vec<AtomicU8>,
 
     pub(crate) actual_image_count: usize,
+    /// Number of CPU frame slots. Decoupled from the swapchain image count so
+    /// acquiring one frame's image never stalls on a slot's previous present.
+    pub(crate) slot_count: usize,
     pub(crate) actual_format: Format,
+    pub(crate) present_mode: PresentMode,
     frame_timeline: usize,
 
     pub(crate) extent: vk::Extent2D,
@@ -117,12 +123,43 @@ impl InnerSwapchain {
 
         let support = surface.get_swapchain_support(ctx.device.physical_device.handle).expect("Swapchain not supported!!");
 
-        let present_mode = {
-            if support.present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
-                vk::PresentModeKHR::MAILBOX
-            } else {
+        let present_mode_vk = match swapchain_description.present_mode.to_vk() {
+            Some(requested) if support.present_modes.contains(&requested) => requested,
+            Some(requested) => {
+                println!("Requested present mode {:?} is not supported; falling back to FIFO", swapchain_description.present_mode);
+                let _ = requested;
                 vk::PresentModeKHR::FIFO
             }
+            None => {
+                // Auto preserves the historical behavior.
+                if support.present_modes.contains(&vk::PresentModeKHR::MAILBOX) {
+                    vk::PresentModeKHR::MAILBOX
+                } else {
+                    vk::PresentModeKHR::FIFO
+                }
+            }
+        };
+        let present_mode = PresentMode::from_vk(present_mode_vk).unwrap_or(PresentMode::Fifo);
+
+        let composite_alpha = swapchain_description.composite_alpha.to_vk();
+        let composite_alpha = if support.capabilities.supported_composite_alpha.contains(composite_alpha) {
+            composite_alpha
+        } else {
+            let fallbacks = [
+                CompositeAlpha::Opaque,
+                CompositeAlpha::PreMultiplied,
+                CompositeAlpha::PostMultiplied,
+                CompositeAlpha::Inherit,
+            ];
+            fallbacks.into_iter().map(CompositeAlpha::to_vk).find(|&candidate| support.capabilities.supported_composite_alpha.contains(candidate)).unwrap_or(vk::CompositeAlphaFlagsKHR::OPAQUE)
+        };
+
+        let requested_usage = swapchain_description.image_usage.to_vk();
+        let image_usage = requested_usage & support.capabilities.supported_usage_flags;
+        let image_usage = if image_usage.is_empty() {
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+        } else {
+            image_usage
         };
 
         let requested_format = swapchain_description.format.to_vk();
@@ -164,7 +201,7 @@ impl InnerSwapchain {
         let image_count = {
             let min = support.capabilities.min_image_count;
             let max = support.capabilities.max_image_count;
-            let requested = swapchain_description.frames_in_flight;
+            let requested = swapchain_description.image_count.unwrap_or_else(|| swapchain_description.frames_in_flight.saturating_add(1)).max(swapchain_description.frames_in_flight.max(1));
             if max == 0 {
                 requested.max(min)
             } else {
@@ -179,12 +216,12 @@ impl InnerSwapchain {
             .image_color_space(surface_format.color_space)
             .image_extent(extent)
             .image_array_layers(1)
-            .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST)
+            .image_usage(image_usage)
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(support.capabilities.current_transform)
-            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-            .present_mode(present_mode)
-            .clipped(true)
+            .composite_alpha(composite_alpha)
+            .present_mode(present_mode_vk)
+            .clipped(swapchain_description.clipped)
             .old_swapchain(match old_swapchain {
                 Some(s) => s.handle,
                 None => vk::SwapchainKHR::null(),
@@ -200,7 +237,7 @@ impl InnerSwapchain {
                 image: *img,
                 format: surface_format.format,
                 allocation: AllocationSource::Dedicated(Allocation::default()),
-                usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_DST,
+                usage: ImageUsage::from_vk(image_usage),
             })
             .collect();
 
@@ -209,7 +246,7 @@ impl InnerSwapchain {
             .map(|img| {
                 let raw_image = img.image;
                 let format = img.format;
-                let inner_view = ctx.device.create_image_view(&img, &ImageViewDescription::default());
+                let inner_view = ctx.device.create_image_view(&img, &ImageViewDescription::default(), img.usage);
                 let raw = inner_view.view;
                 let view_id = ctx.image_views.write().unwrap().insert(inner_view);
                 let image_id = ctx.images.write().unwrap().insert(img);
@@ -219,6 +256,8 @@ impl InnerSwapchain {
                     default_view: ImageView {
                         raw,
                         id: view_id,
+                        sampled_index: u32::MAX,
+                        storage_index: u32::MAX,
                     },
                     id: image_id,
                     format,
@@ -226,10 +265,12 @@ impl InnerSwapchain {
             })
             .collect();
 
-        let acquire_semaphores = unsafe { (0..actual_image_count).map(|_| ctx.device.handle.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap()).collect() };
+        let slot_count = (swapchain_description.frames_in_flight as usize).min(actual_image_count).max(1);
+        let acquire_semaphores = unsafe { (0..slot_count).map(|_| ctx.device.handle.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap()).collect() };
         let present_semaphores = unsafe { (0..actual_image_count).map(|_| ctx.device.handle.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap()).collect() };
 
-        let fences = unsafe { (0..actual_image_count).map(|_| ctx.device.handle.create_fence(&vk::FenceCreateInfo::default().flags(FenceCreateFlags::SIGNALED), None).unwrap()).collect() };
+        let fences = unsafe { (0..slot_count).map(|_| ctx.device.handle.create_fence(&vk::FenceCreateInfo::default().flags(FenceCreateFlags::SIGNALED), None).unwrap()).collect() };
+        let present_states = (0..slot_count).map(|_| AtomicU8::new(0)).collect();
 
         InnerSwapchain {
             ctx,
@@ -240,75 +281,73 @@ impl InnerSwapchain {
             acquire_semaphores,
             present_semaphores,
             fences,
+            present_states,
             actual_image_count,
+            slot_count,
             actual_format,
+            present_mode,
             frame_timeline: 0,
             extent,
         }
     }
 
-    pub(crate) fn acquire_image(&mut self) -> AcquiredImage {
+    pub(crate) fn acquire_image(&mut self) -> Result<AcquiredImage, SwapchainError> {
         let ctx = self.ctx;
         let slot = self.frame_timeline;
 
         unsafe {
-            ctx.device.handle.wait_for_fences(&[self.fences[slot]], true, u64::MAX).unwrap();
-            ctx.device.handle.reset_fences(&[self.fences[slot]]).unwrap();
+            ctx.device.handle.wait_for_fences(&[self.fences[slot]], true, u64::MAX).map_err(SwapchainError::from_vk)?;
+            ctx.device.handle.reset_fences(&[self.fences[slot]]).map_err(SwapchainError::from_vk)?;
         }
+        self.present_states[slot].store(0, Ordering::Release);
 
         let acquire_info = vk::AcquireNextImageInfoKHR::default().swapchain(self.handle).timeout(u64::MAX).semaphore(self.acquire_semaphores[slot]).device_mask(1);
 
-        let (index, _) = unsafe { self.swapchain_loader.acquire_next_image2(&acquire_info).expect("Failed to acquire image") };
+        let (index, suboptimal) = unsafe { self.swapchain_loader.acquire_next_image2(&acquire_info) }.map_err(SwapchainError::from_vk)?;
+        let image_index = index as usize;
+        assert!(image_index < self.images.len(), "swapchain returned image index {image_index} out of range");
 
-        AcquiredImage {
-            image: self.images[index as usize],
-            image_index: index as usize,
+        Ok(AcquiredImage {
+            image: self.images[image_index],
+            image_index,
             acquire_semaphore: self.acquire_semaphores[slot],
-            present_semaphore: self.present_semaphores[index as usize],
+            present_semaphore: self.present_semaphores[image_index],
+            present_fence: self.fences[slot],
+            present_state: &self.present_states[slot] as *const AtomicU8,
             slot,
-            slot_count: self.actual_image_count,
-        }
+            slot_count: self.slot_count,
+            suboptimal,
+        })
     }
 
-    pub(crate) fn present(&mut self, acquired_image: &AcquiredImage, counter: Counter) {
+    pub(crate) fn present(&mut self, acquired_image: &AcquiredImage) -> Result<(), SwapchainError> {
         let ctx = self.ctx;
-        let (queue_id, value) = counter.decode();
-        let queue = ctx.queues.get_queue(queue_id);
+        let state = unsafe { (*acquired_image.present_state).load(Ordering::Acquire) };
+        if state == 0 {
+            return Err(SwapchainError::PresentNotSignaled);
+        }
+        let queue_type = QueueType::QUEUE_TYPES[usize::from(state - 1)];
+        let queue = ctx.queues.get_queue(queue_type);
 
-        queue.with_lock(|queue| unsafe {
-            ctx.device
-                .handle
-                .queue_submit2(
-                    queue.queue,
-                    &[
-                        vk::SubmitInfo2::default()
-                            .wait_semaphore_infos(&[
-                                vk::SemaphoreSubmitInfo {
-                                    semaphore: queue.semaphore,
-                                    value,
-                                    stage_mask: vk::PipelineStageFlags2::ALL_COMMANDS,
-                                    device_index: 0,
-                                    ..Default::default()
-                                },
-                            ])
-                            .signal_semaphore_infos(&[
-                                vk::SemaphoreSubmitInfo {
-                                    semaphore: acquired_image.present_semaphore,
-                                    value: 0,
-                                    stage_mask: vk::PipelineStageFlags2::ALL_COMMANDS,
-                                    device_index: 0,
-                                    ..Default::default()
-                                },
-                            ]),
-                    ],
-                    self.fences[acquired_image.slot],
-                )
-                .unwrap();
-
-            self.swapchain_loader.queue_present(queue.queue, &vk::PresentInfoKHR::default().swapchains(&[self.handle]).image_indices(&[acquired_image.image_index as u32]).wait_semaphores(&[acquired_image.present_semaphore])).expect("Failed to present image");
+        let presented = queue.with_lock(|queue| unsafe {
+            match self.swapchain_loader.queue_present(queue.queue, &vk::PresentInfoKHR::default().swapchains(&[self.handle]).image_indices(&[acquired_image.image_index as u32]).wait_semaphores(&[acquired_image.present_semaphore])) {
+                Ok(false) => Ok(()),
+                Ok(true) => Err(SwapchainError::Suboptimal),
+                Err(error) => Err(SwapchainError::from_vk(error)),
+            }
         });
 
-        self.frame_timeline = (acquired_image.slot + 1) % self.actual_image_count;
+        match presented {
+            Ok(()) => {
+                self.frame_timeline = (acquired_image.slot + 1) % self.slot_count;
+                Ok(())
+            }
+            Err(SwapchainError::Suboptimal) => {
+                self.frame_timeline = (acquired_image.slot + 1) % self.slot_count;
+                Err(SwapchainError::Suboptimal)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn cleanup(&self) {

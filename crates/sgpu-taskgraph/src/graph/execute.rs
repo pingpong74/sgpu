@@ -15,8 +15,6 @@ use crate::{
 struct FrameState {
     counters: [Vec<Option<Counter>>; 3],
     last: [Option<Counter>; 3],
-    last_frame_complete_counter: Option<Counter>,
-    present_counter: Option<Counter>,
 }
 
 impl FrameState {
@@ -24,8 +22,6 @@ impl FrameState {
         FrameState {
             counters: std::array::from_fn(|queue| vec![None; plan.submits[queue].len()]),
             last: [None, None, None],
-            last_frame_complete_counter: None,
-            present_counter: None,
         }
     }
 }
@@ -39,9 +35,9 @@ struct FrameCtx<'a, D> {
     frame_fresh: bool,
     /// The counters of this slot's own last run.
     ring: [Option<Counter>; 3],
-    /// The counters of the previous frame, whatever slot it ran on. A
+    /// The last counter submitted on each queue before this frame. A
     /// resource shared across slots was last used there.
-    seeded: [Option<Counter>; 3],
+    shared_seed: [Option<Counter>; 3],
     timing: Option<&'a QueryPool>,
     external_wait: &'a [ExternalWait],
 }
@@ -52,6 +48,8 @@ pub(crate) struct RuntimeInfo {
     pub(crate) curr_frame: usize,
     pub(crate) per_frame_counters: Vec<[Option<Counter>; 3]>,
     pub(crate) frame_executed: Vec<bool>,
+    /// The most recent counter submitted on each queue, across every slot.
+    pub(crate) last_queue_counters: [Option<Counter>; 3],
 }
 
 impl RuntimeInfo {
@@ -61,6 +59,7 @@ impl RuntimeInfo {
             curr_frame: 0,
             per_frame_counters: vec![[None, None, None]; frames_in_flight],
             frame_executed: vec![false; frames_in_flight],
+            last_queue_counters: [None, None, None],
         }
     }
 }
@@ -73,23 +72,22 @@ pub(crate) struct CompiledGraph<'g, R, D> {
 }
 
 impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
-    pub(crate) fn run(&mut self, pool: &mut ResourcePool, timing_enabled: bool, timing_state: &mut Option<NodeTimingState>, acquired: Option<&AcquiredImage>, external_wait: &[ExternalWait], data: &D) -> Counter {
+    pub(crate) fn run(&mut self, pool: &mut ResourcePool, timing_enabled: bool, timing_state: &mut Option<NodeTimingState>, pending_before_frame: &[Option<Counter>; 3], acquired: Option<&AcquiredImage>, external_wait: &[ExternalWait], data: &D) -> SmallVec<[Counter; 3]> {
         let slot_count = self.runtime.per_frame_counters.len();
 
         if let Some(acquired) = acquired {
-            assert!(acquired.frame_index() < slot_count, "acquired slot {} out of range for slot count {}", acquired.frame_index(), slot_count);
-            self.runtime.curr_frame = acquired.frame_index();
+            self.runtime.curr_frame = acquired.frame_slot() % slot_count;
         } else {
             self.runtime.curr_frame = (self.runtime.curr_frame + 1) % slot_count;
         }
 
         let curr = self.runtime.curr_frame;
         let slot_fresh = !self.runtime.frame_executed[curr];
-        let seeded = self.runtime.per_frame_counters[(curr + slot_count - 1) % slot_count];
+        let shared_seed = self.runtime.last_queue_counters;
         let ring = self.runtime.per_frame_counters[curr];
 
-        self.ensure_timing_pools(timing_enabled, timing_state, self.declarations.len());
-        pool.refresh_views();
+        self.ensure_timing_pools(timing_enabled, timing_state, self.declarations.len(), pending_before_frame);
+        pool.refresh_views(pending_before_frame);
 
         let timing = self.timing_pool(timing_enabled, timing_state, curr);
         let mut frame = FrameState::new(&self.plan);
@@ -102,7 +100,7 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
                 curr,
                 frame_fresh: slot_fresh,
                 ring,
-                seeded,
+                shared_seed,
                 timing,
                 external_wait,
             };
@@ -111,56 +109,26 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
         }
 
         for queue in 0..3 {
-            self.runtime.per_frame_counters[curr][queue] = frame.last[queue].or(seeded[queue]);
+            let slot_counter = frame.last[queue].or(ring[queue]);
+            self.runtime.per_frame_counters[curr][queue] = slot_counter;
+            self.runtime.last_queue_counters[queue] = frame.last[queue].or(self.runtime.last_queue_counters[queue]);
         }
         self.runtime.frame_executed[curr] = true;
         self.runtime.executed_once = true;
 
         self.mark_timing_written(timing_enabled, timing_state, curr);
-        frame.present_counter.or(frame.last_frame_complete_counter).expect("graph has no nodes")
+
+        let counters: SmallVec<[Counter; 3]> = frame.last.into_iter().flatten().collect();
+        assert!(!counters.is_empty(), "graph has no nodes");
+        counters
     }
 
     fn drain(&self, ctx: &FrameCtx<'_, D>, frame: &mut FrameState) {
-        let plan = &self.plan;
-
-        // redundancy
-        let mut in_degree: [Vec<usize>; 3] = std::array::from_fn(|queue| vec![0; plan.submits[queue].len()]);
-        for column in &plan.submits {
-            for submit in column {
-                for signal in &submit.signals {
-                    in_degree[signal.queue][signal.index] += 1;
-                }
-            }
-        }
-
-        let mut ready: Vec<SubmitId> = Vec::new();
-        for (queue, degrees) in in_degree.iter().enumerate() {
-            for (index, degree) in degrees.iter().enumerate() {
-                if *degree == 0 {
-                    ready.push(SubmitId {
-                        queue,
-                        index,
-                    });
-                }
-            }
-        }
-
-        let mut drained = 0;
-        while let Some(id) = ready.pop() {
+        for &id in &self.plan.order {
             self.record_submit(ctx, frame, id);
-            drained += 1;
-
-            for &signal in &plan.submits[id.queue][id.index].signals {
-                let degree = &mut in_degree[signal.queue][signal.index];
-                *degree -= 1;
-                if *degree == 0 {
-                    ready.push(signal);
-                }
-            }
         }
 
-        let planned: usize = plan.submits.iter().map(|column| column.len()).sum();
-        debug_assert_eq!(drained, planned, "plan must be acyclic: every submit drains");
+        debug_assert_eq!(self.plan.order.len(), self.plan.submits.iter().map(Vec::len).sum::<usize>(), "plan must be acyclic: every submit drains");
     }
 
     fn record_submit(&self, ctx: &FrameCtx<'_, D>, frame: &mut FrameState, id: SubmitId) {
@@ -172,10 +140,8 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
             waits.push((counter, wait.stage));
         }
         for slot in &submit.previous_waits {
-            // A slot-local resource was last used when this slot last ran; a
-            // shared one was used by the previous frame, on its own slot.
             let counters = if slot.shared {
-                ctx.seeded
+                ctx.shared_seed
             } else {
                 ctx.ring
             };
@@ -184,26 +150,23 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
             }
         }
 
-        let mut cmds = Vec::with_capacity(submit.exec_batches.len());
-        for (position, batch) in submit.exec_batches.iter().enumerate() {
-            let mut cmd = sgpu::record(submit.queue);
+        let mut cmd = sgpu::record(submit.queue);
 
-            if position == 0 {
-                if submit.acquire
-                    && let Some(acquired) = ctx.acquired
-                {
-                    cmd.wait_for_swapchain_image(acquired);
-                }
-                for &(counter, stage) in &waits {
-                    cmd.wait_for(counter, stage);
-                }
-                if id.index == 0 && !ctx.external_wait.is_empty() {
-                    for wait in ctx.external_wait {
-                        cmd.wait_for(wait.counter, wait.stage);
-                    }
-                }
+        if submit.acquire
+            && let Some(acquired) = ctx.acquired
+        {
+            cmd.wait_for_swapchain_image(acquired);
+        }
+        for &(counter, stage) in &waits {
+            cmd.wait_for(counter, stage);
+        }
+        if id.index == 0 && !ctx.external_wait.is_empty() {
+            for wait in ctx.external_wait {
+                cmd.wait_for(wait.counter, wait.stage);
             }
+        }
 
+        for batch in &submit.exec_batches {
             let before = if ctx.frame_fresh {
                 &batch.first_frame_barriers
             } else {
@@ -234,21 +197,21 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
             }
 
             self.record_barriers(ctx, &mut cmd, &batch.after_barriers);
-
-            cmds.push(cmd);
         }
 
-        let counter = sgpu::submit(&cmds);
+        if submit.terminal
+            && let Some(acquired) = ctx.acquired
+        {
+            cmd.signal_present_on_submit(acquired);
+        }
+
+        let counter = sgpu::submit(std::slice::from_ref(&cmd));
         frame.counters[id.queue][id.index] = Some(counter);
         frame.last[id.queue] = Some(counter);
-        frame.last_frame_complete_counter = Some(counter);
-        if submit.terminal {
-            frame.present_counter = Some(counter);
-        }
     }
 
     fn record_barriers(&self, ctx: &FrameCtx<'_, D>, cmd: &mut sgpu::CommandBuffer, planned: &Barriers) {
-        let images: SmallVec<[ImageBarrier; 8]> = planned
+        let images: SmallVec<[ImageBarrier<'_>; 8]> = planned
             .images
             .iter()
             .map(|image| ImageBarrier {
@@ -276,7 +239,7 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
     }
 
     /// Create the timestamp pools the current timing settings need.
-    fn ensure_timing_pools(&self, enabled: bool, timing: &mut Option<NodeTimingState>, node_count: usize) {
+    fn ensure_timing_pools(&self, enabled: bool, timing: &mut Option<NodeTimingState>, node_count: usize, pending_before_frame: &[Option<Counter>; 3]) {
         if !enabled || node_count == 0 {
             return;
         }
@@ -288,10 +251,9 @@ impl<'g, R: 'g, D: 'g> CompiledGraph<'g, R, D> {
             return;
         }
 
-        if timing.is_some() {
-            sgpu::wait_idle();
+        for counter in pending_before_frame.iter().flatten() {
+            sgpu::wait(*counter);
         }
-
         *timing = Some(NodeTimingState::new(slot_count, query_count));
     }
 

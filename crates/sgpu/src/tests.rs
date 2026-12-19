@@ -7,7 +7,7 @@ mod tests {
     fn init() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
-            crate::sgpu_init(&SgpuInititizationInfo::default());
+            let _ = crate::sgpu_init(&SgpuInititizationInfo::default());
         });
     }
 
@@ -171,5 +171,32 @@ mod tests {
         for buf in buffers {
             crate::destroy_buffer(buf);
         }
+    }
+
+    #[test]
+    fn test_deferred_destroy_buffer_keeps_descriptor_slot_until_submit_completes() {
+        init();
+        let buffer = crate::create_buffer(&BufferDescription {
+            usage: BufferUsage::STORAGE | BufferUsage::TRANSFER_DST,
+            size: 4 * 16,
+            memory_type: MemoryType::HostVisible,
+        });
+
+        let mut cmd = crate::record(QueueType::Graphics);
+        cmd.fill_buffer(buffer, 0, 4 * 16, 0x1234ABCD);
+        cmd.destroy_buffer(buffer);
+
+        // The buffer's bindless descriptor slot must stay reserved while the
+        // command buffer holding the deferred destruction is pending.
+        let other = crate::create_buffer(&BufferDescription {
+            usage: BufferUsage::STORAGE | BufferUsage::TRANSFER_DST,
+            size: 4 * 16,
+            memory_type: MemoryType::HostVisible,
+        });
+        assert_ne!(other.descriptor_index, buffer.descriptor_index);
+
+        let counter = crate::submit(std::slice::from_ref(&cmd));
+        crate::wait(counter);
+        crate::destroy_buffer(other);
     }
 }

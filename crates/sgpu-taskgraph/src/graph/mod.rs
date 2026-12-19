@@ -12,6 +12,7 @@ use crate::resource::{PassBlasId, PassBufferId, PassImageId, PassTlasId};
 use compile::{GraphError, NodeDeclaration};
 use execute::{CompiledGraph, RuntimeInfo};
 use sgpu::{AcquiredImage, Blas, Buffer, BufferDescription, Counter, Image, ImageDescription, PipelineStage, QueueType, Tlas};
+use smallvec::SmallVec;
 
 /// A counter wait that comes from outside the graph.
 #[derive(Clone, Copy)]
@@ -31,6 +32,8 @@ pub struct TaskGraph<'g, R, D> {
     pub(crate) frames_in_flight: usize,
     node_timing_enabled: bool,
     node_timing: Option<NodeTimingState>,
+    /// Most recent counter submitted on each queue by this graph.
+    in_flight: [Option<Counter>; 3],
 }
 
 impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
@@ -45,6 +48,7 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
             frames_in_flight,
             node_timing_enabled: false,
             node_timing: None,
+            in_flight: [None; 3],
         }
     }
 
@@ -163,17 +167,40 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
         self.pool.set_buffer(id, buffer)
     }
 
+    /// Rebind an external Tlas
+    pub fn set_tlas(&mut self, id: PassTlasId, tlas: Tlas) {
+        self.pool.set_tlas(id, tlas)
+    }
+
+    /// Rebind an external Tlas
+    pub fn set_blas(&mut self, id: PassBlasId, blas: Blas) {
+        self.pool.set_blas(id, blas)
+    }
+
+    /// Recreate a persistent buffer with a new description.
+    pub fn recreate_persistent_buffer(&mut self, id: PassBufferId, desc: &BufferDescription) {
+        let pending = self.in_flight;
+        self.pool.recreate_persistent_buffer(id, desc, self.frames_in_flight, &pending);
+        self.pool.flush_retired();
+    }
+
+    /// Recreate a persistent image with a new description
+    pub fn recreate_persistent_image(&mut self, id: PassImageId, desc: &ImageDescription) {
+        let pending = self.in_flight;
+        self.pool.recreate_persistent_image(id, desc, self.frames_in_flight, &pending);
+        self.pool.flush_retired();
+    }
+
     /// Resizes all resize able resources
     pub fn resize(&mut self, width: u32, height: u32) {
-        sgpu::wait_idle();
-        self.pool.resize_images(width, height, self.frames_in_flight);
+        let pending = self.in_flight;
+        self.pool.resize_images(width, height, self.frames_in_flight, &pending);
 
-        let Some(compiled) = &mut self.compiled else {
-            return;
-        };
-
-        compiled.runtime = RuntimeInfo::new(self.frames_in_flight);
-        self.pool.materialize_transients(self.frames_in_flight, &compiled.heaps);
+        if let Some(compiled) = &mut self.compiled {
+            compiled.runtime = RuntimeInfo::new(self.frames_in_flight);
+            self.pool.materialize_transients(self.frames_in_flight, &compiled.heaps, &pending);
+        }
+        self.pool.flush_retired();
     }
 
     /// Builds the task graph.
@@ -197,10 +224,11 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
 
         let (plan, heaps) = compile::build(&self.pool, &declarations)?;
 
-        sgpu::wait_idle();
-        self.pool.materialize_persistent_images(self.frames_in_flight, false);
-        self.pool.materialize_persistent_buffers(self.frames_in_flight);
-        self.pool.materialize_transients(self.frames_in_flight, &heaps);
+        let pending = self.in_flight;
+        self.pool.materialize_persistent_images(self.frames_in_flight, false, &pending);
+        self.pool.materialize_persistent_buffers(self.frames_in_flight, &pending);
+        self.pool.materialize_transients(self.frames_in_flight, &heaps, &pending);
+        self.pool.flush_retired();
 
         self.compiled = Some(CompiledGraph {
             declarations,
@@ -212,9 +240,24 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
         Ok(())
     }
 
-    /// Execute the task graph with given data, iamge and waits
-    pub fn execute(&mut self, data: &D, acquired: Option<&AcquiredImage>, external_waits: &[ExternalWait]) -> Counter {
-        self.compiled.as_mut().expect("Task graph is not compiled").run(&mut self.pool, self.node_timing_enabled, &mut self.node_timing, acquired, external_waits, data)
+    /// Execute the task graph with the given data, image, and external waits.
+    ///
+    /// Returns the last counter submitted on each queue that ran work in this
+    /// frame, in `Graphics`, `Compute`, `Transfer` order. Queues that submitted
+    /// nothing are omitted. Wait on every returned counter to wait for the
+    /// whole frame; the graph does not add cross-queue waits for this purpose.
+    pub fn execute(&mut self, data: &D, acquired: Option<&AcquiredImage>, external_waits: &[ExternalWait]) -> SmallVec<[Counter; 3]> {
+        self.pool.flush_retired();
+        let counters = self.compiled.as_mut().expect("Task graph is not compiled").run(&mut self.pool, self.node_timing_enabled, &mut self.node_timing, &self.in_flight, acquired, external_waits, data);
+
+        if let Some(compiled) = &self.compiled {
+            for (slot, counter) in self.in_flight.iter_mut().zip(compiled.runtime.last_queue_counters) {
+                if counter.is_some() {
+                    *slot = counter;
+                }
+            }
+        }
+        counters
     }
 
     /// Enable or disable automatic per-node GPU timing.
@@ -254,7 +297,7 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
             return None;
         }
 
-        let timestamps = timing.pools.get(slot)?.get_timestamps_ns(0, timing.query_count);
+        let timestamps = timing.pools.get(slot)?.get_timestamps_ns(0, timing.query_count).ok()?;
         let present_node = self.present_node;
         let nodes = self
             .entries
@@ -281,6 +324,14 @@ impl<'g, R: 'g, D: 'g> TaskGraph<'g, R, D> {
             slot,
             nodes,
         })
+    }
+}
+
+impl<'g, R, D> Drop for TaskGraph<'g, R, D> {
+    fn drop(&mut self) {
+        for counter in self.in_flight.into_iter().flatten() {
+            sgpu::wait(counter);
+        }
     }
 }
 

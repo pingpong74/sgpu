@@ -17,7 +17,13 @@ impl Instance {
         let supported_exts = unsafe { entry.enumerate_instance_extension_properties(None).unwrap() };
         let supported_names: Vec<&std::ffi::CStr> = supported_exts.iter().map(|e| unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) }).collect();
 
-        if sgpu_init_info.enable_validation_layers {
+        const VALIDATION_LAYER: &std::ffi::CStr = c"VK_LAYER_KHRONOS_validation";
+
+        // Whether the validation layer is actually present (and wanted).
+        let validation_layer_available = sgpu_init_info.enable_validation_layers && unsafe { entry.enumerate_instance_layer_properties().map(|layers| layers.iter().any(|layer| std::ffi::CStr::from_ptr(layer.layer_name.as_ptr()) == VALIDATION_LAYER)).unwrap_or(false) };
+
+        let debug_utils_enabled = validation_layer_available && supported_names.contains(&ash::ext::debug_utils::NAME);
+        if debug_utils_enabled {
             required_extensions.push(ash::ext::debug_utils::NAME.as_ptr());
         }
 
@@ -58,15 +64,8 @@ impl Instance {
             }
         }
 
-        const VALIDATION_LAYER: &std::ffi::CStr = c"VK_LAYER_KHRONOS_validation";
         let layer_names = [VALIDATION_LAYER.as_ptr()];
 
-        // Whether the validation layer is actually present (and wanted).
-        let validation_layer_available = sgpu_init_info.enable_validation_layers && unsafe { entry.enumerate_instance_layer_properties().map(|layers| layers.iter().any(|layer| std::ffi::CStr::from_ptr(layer.layer_name.as_ptr()) == VALIDATION_LAYER)).unwrap_or(false) };
-
-        // Sync validation (VK_EXT_validation_features) rides on top of the
-        // validation layer: it reports missing/incorrect barriers, WAW/RAW
-        // hazards and layout mistakes at submit time.
         let enable_sync_validation = sgpu_init_info.enable_sync_validation && validation_layer_available && push_if_supported(ash::ext::validation_features::NAME);
 
         let app_info = vk::ApplicationInfo {
@@ -90,7 +89,7 @@ impl Instance {
             eprintln!("Warning: VK_LAYER_KHRONOS_validation not available, validation layers disabled");
         }
 
-        if sgpu_init_info.enable_validation_layers {
+        if debug_utils_enabled {
             create_info = create_info.push_next(&mut debug_create_info);
         }
 
@@ -103,7 +102,7 @@ impl Instance {
         let mut debug_messenger: Option<vk::DebugUtilsMessengerEXT> = None;
         let mut debug_loader: Option<ash::ext::debug_utils::Instance> = None;
 
-        if sgpu_init_info.enable_validation_layers {
+        if debug_utils_enabled {
             let debug_utils_loader = ash::ext::debug_utils::Instance::new(&entry, &instance);
 
             debug_messenger = Some(unsafe { debug_utils_loader.create_debug_utils_messenger(&debug_create_info, None) }.expect("Debug Utils Messenger creation failed"));

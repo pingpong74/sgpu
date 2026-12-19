@@ -16,13 +16,35 @@ use crate::{
 use super::instance::Instance;
 use ash::vk;
 use gpu_allocator::vulkan::{Allocation, AllocationCreateDesc, AllocationScheme};
-use slotmap::{DefaultKey, Key, SlotMap};
+use slotmap::{DefaultKey, SlotMap};
+use smallvec::SmallVec;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::ThreadId,
 };
+
+pub(crate) enum DeferredDestroy {
+    Buffer(InnerBuffer, Option<u32>),
+    Image(InnerImage),
+    ImageView(InnerImageView, Option<u32>, Option<u32>),
+    AccelerationStructure(InnerAccelerationStructure, Option<u32>),
+}
+
+struct DeferredEntry {
+    /// (queue index in Context::queues.queues, timeline value that must finish for this resource to be destroyed)
+    pending: SmallVec<[(usize, u64); 3]>,
+    action: DeferredDestroy,
+}
+
+#[derive(Default)]
+struct DeferredQueue {
+    entries: Vec<DeferredEntry>,
+}
 
 pub(crate) struct Context {
     pub(crate) instance: Instance,
@@ -38,6 +60,9 @@ pub(crate) struct Context {
     pub(crate) acceleration_structures: RwLock<SlotMap<DefaultKey, InnerAccelerationStructure>>,
 
     pub(crate) thread_cmd_pool_pool: RwLock<HashMap<ThreadId, ThreadCommandPools>>,
+
+    deferred: Mutex<DeferredQueue>,
+    deferred_scheduled: AtomicBool,
 }
 
 impl Context {
@@ -45,7 +70,7 @@ impl Context {
         let instance = Instance::new(init_info);
         let device = Device::new(init_info, &instance);
         let queues = device.get_queues();
-        let bindless_set = BindlessDescriptorSet::new(&device);
+        let bindless_set = BindlessDescriptorSet::new(&device, device.bindless_limits);
 
         Context {
             instance,
@@ -60,6 +85,70 @@ impl Context {
             acceleration_structures: RwLock::new(Default::default()),
 
             thread_cmd_pool_pool: RwLock::new(HashMap::new()),
+
+            deferred: Mutex::new(DeferredQueue::default()),
+            deferred_scheduled: AtomicBool::new(false),
+        }
+    }
+
+    /// Destroys deferred resources whose referencing submissions have completed.
+    pub(crate) fn flush_deferred(&self) {
+        if !self.deferred_scheduled.load(Ordering::Acquire) {
+            return;
+        }
+
+        let ready = {
+            let mut deferred = self.deferred.lock().unwrap();
+            if deferred.entries.is_empty() {
+                self.deferred_scheduled.store(false, Ordering::Release);
+                return;
+            }
+
+            let completed: SmallVec<[u64; 3]> = self.queues.queues.iter().map(|queue| unsafe { self.device.handle.get_semaphore_counter_value(queue.semaphore).unwrap_or(0) }).collect();
+
+            let mut ready = Vec::new();
+            let mut pending_entries = Vec::with_capacity(deferred.entries.len());
+            for entry in deferred.entries.drain(..) {
+                let done = entry.pending.iter().all(|&(queue, value)| completed.get(queue).copied().unwrap_or(0) >= value);
+                if done {
+                    ready.push(entry.action);
+                } else {
+                    pending_entries.push(entry);
+                }
+            }
+            deferred.entries = pending_entries;
+            self.deferred_scheduled.store(!deferred.entries.is_empty(), Ordering::Release);
+            ready
+        };
+
+        for action in ready {
+            self.destroy_deferred(action);
+        }
+    }
+
+    /// Destroys one resource detached for deferred destruction. Descriptor
+    /// slots are cleared and released before the Vulkan destroy.
+    pub(crate) fn destroy_deferred(&self, action: DeferredDestroy) {
+        match action {
+            DeferredDestroy::Buffer(inner, descriptor_index) => {
+                if let Some(index) = descriptor_index {
+                    self.bindless_descriptor_set.release_buffer_descriptor(&self.device, index);
+                }
+                self.device.destroy_buffer(inner);
+            }
+            DeferredDestroy::Image(inner) => {
+                self.device.destroy_image(inner);
+            }
+            DeferredDestroy::ImageView(inner, sampled_index, storage_index) => {
+                self.bindless_descriptor_set.release_image_view_descriptors(&self.device, sampled_index, storage_index);
+                self.device.destroy_image_view(inner);
+            }
+            DeferredDestroy::AccelerationStructure(inner, descriptor_index) => {
+                if let Some(index) = descriptor_index {
+                    self.bindless_descriptor_set.release_acceleration_structure_descriptor(&self.device, index);
+                }
+                self.device.destroy_acceleration_structure(inner);
+            }
         }
     }
 
@@ -68,16 +157,18 @@ impl Context {
         let buffer = inner_buffer.buffer;
         let device_address = inner_buffer.device_address;
         let id = self.buffers.write().unwrap().insert(inner_buffer);
-        // Janky stuff
-        if desc.usage.contains(BufferUsage::STORAGE) {
-            self.bindless_descriptor_set.write_buffer(&self.device, buffer, id.data().as_ffi() as u32);
-        }
+        let descriptor_index = if desc.usage.contains(BufferUsage::STORAGE) {
+            self.bindless_descriptor_set.allocate_buffer_descriptor(&self.device, buffer)
+        } else {
+            u32::MAX
+        };
 
         Buffer {
             raw: buffer,
             id,
             device_address,
             size: desc.size,
+            descriptor_index,
         }
     }
 
@@ -104,9 +195,19 @@ impl Context {
         unsafe { std::slice::from_raw_parts_mut(mapped_ptr as *mut T, len) }
     }
 
+    /// Detach a buffer from the context for deferred destruction by a
+    /// command buffer.
+    pub(crate) fn detach_buffer(&self, buffer: Buffer) -> DeferredDestroy {
+        let inner = self.buffers.write().unwrap().remove(buffer.id).expect("Tried destroy buffer twice");
+        let descriptor_index = (buffer.descriptor_index != u32::MAX).then_some(buffer.descriptor_index);
+        DeferredDestroy::Buffer(inner, descriptor_index)
+    }
+
     pub(crate) fn destroy_buffer(&self, buffer: Buffer) {
         let inner = self.buffers.write().unwrap().remove(buffer.id).expect("Tried destroy buffer twice");
-
+        if buffer.descriptor_index != u32::MAX {
+            self.bindless_descriptor_set.release_buffer_descriptor(&self.device, buffer.descriptor_index);
+        }
         self.device.destroy_buffer(inner);
     }
 
@@ -225,15 +326,18 @@ impl Context {
                 let size = inner.size;
                 let id = self.buffers.write().unwrap().insert(inner);
 
-                if member.desc.usage.contains(BufferUsage::STORAGE) {
-                    self.bindless_descriptor_set.write_buffer(&self.device, buffer, id.data().as_ffi() as u32);
-                }
+                let descriptor_index = if member.desc.usage.contains(BufferUsage::STORAGE) {
+                    self.bindless_descriptor_set.allocate_buffer_descriptor(&self.device, buffer)
+                } else {
+                    u32::MAX
+                };
 
                 Buffer {
                     raw: buffer,
                     id,
                     device_address,
                     size,
+                    descriptor_index,
                 }
             })
             .collect();
@@ -242,40 +346,52 @@ impl Context {
     }
 
     pub(crate) fn create_image_view(&self, desc: &ImageViewDescription, image: Image) -> ImageView {
-        let (inner_view, usage) = {
+        let usage = {
+            let images = self.images.read().unwrap();
+            images.get(image.id).expect("Invalid image Id").usage
+        };
+        self.create_image_view_with_usage(desc, image, usage)
+    }
+
+    pub(crate) fn create_image_view_with_usage(&self, desc: &ImageViewDescription, image: Image, usage: ImageUsage) -> ImageView {
+        let inner_view = {
             let images = self.images.read().unwrap();
             let inner_image = images.get(image.id).expect("Invalid image Id");
-            (self.device.create_image_view(inner_image, desc), inner_image.usage)
+            assert!(inner_image.usage.contains(usage), "ImageView usage {usage:?} is not supported by image usage {:?}", inner_image.usage);
+            self.device.create_image_view(inner_image, desc, usage)
         };
 
         let raw = inner_view.view;
-
+        let view_usage = inner_view.usage;
         let id = self.image_views.write().unwrap().insert(inner_view);
 
-        if usage.contains(ImageUsage::SAMPLED) {
-            self.bindless_descriptor_set.write_sampled_image(&self.device, raw, id.data().as_ffi() as u32);
-        }
+        // Descriptor bindings follow the view's usage, not every usage the
+        // underlying image happens to support.
+        let (sampled_index, storage_index) = self.bindless_descriptor_set.allocate_image_view_descriptors(&self.device, raw, view_usage);
 
-        if usage.contains(ImageUsage::STORAGE) {
-            self.bindless_descriptor_set.write_storage_image(&self.device, raw, id.data().as_ffi() as u32);
+        ImageView {
+            raw,
+            id,
+            sampled_index,
+            storage_index,
         }
-
-        return ImageView { raw, id };
     }
 
     pub(crate) fn create_sampler(&self, desc: &SamplerDescription) -> Sampler {
         let sampler = self.device.create_sampler(desc);
         let id = self.samplers.write().unwrap().insert(sampler);
-        self.bindless_descriptor_set.write_sampler(&self.device, sampler, id.data().as_ffi() as u32);
+        let descriptor_index = self.bindless_descriptor_set.allocate_sampler_descriptor(&self.device, sampler);
 
         Sampler {
             raw: sampler,
             id,
+            descriptor_index,
         }
     }
 
     pub(crate) fn destroy_sampler(&self, sampler: Sampler) {
         self.samplers.write().unwrap().remove(sampler.id).expect("Tried to destroy Sampler twice");
+        self.bindless_descriptor_set.release_sampler_descriptor(&self.device, sampler.descriptor_index);
         self.device.destroy_sampler(sampler.raw);
     }
 
@@ -344,13 +460,19 @@ impl Context {
         let id = self.acceleration_structures.write().unwrap().insert(inner);
 
         // Bindless slot for the descriptor array route into shaders
-        self.bindless_descriptor_set.write_acceleration_structure(&self.device, raw, id.data().as_ffi() as u32);
+        let descriptor_index = self.bindless_descriptor_set.allocate_acceleration_structure_descriptor(&self.device, raw);
 
         Tlas {
             raw,
             device_address,
             id,
+            descriptor_index,
         }
+    }
+
+    pub(crate) fn detach_acceleration_structure(&self, id: DefaultKey, descriptor_index: Option<u32>) -> DeferredDestroy {
+        let inner = self.acceleration_structures.write().unwrap().remove(id).expect("Tried to destroy acceleration structure twice");
+        DeferredDestroy::AccelerationStructure(inner, descriptor_index)
     }
 
     pub(crate) fn destroy_blas(&self, blas: Blas) {
@@ -360,25 +482,50 @@ impl Context {
 
     pub(crate) fn destroy_tlas(&self, tlas: Tlas) {
         let inner = self.acceleration_structures.write().unwrap().remove(tlas.id).expect("Tried to destroy Tlas twice");
+        self.bindless_descriptor_set.release_acceleration_structure_descriptor(&self.device, tlas.descriptor_index);
         self.device.destroy_acceleration_structure(inner);
     }
 
     pub(crate) fn destroy_pipeline(&self, pipeline: ash::vk::Pipeline) {
-        unsafe { self.device.handle.destroy_pipeline(pipeline, None) };
+        self.device.destroy_pipeline(pipeline);
+    }
+
+    pub(crate) fn destroy_query_pool(&self, pool: vk::QueryPool) {
+        self.device.destroy_query_pool(pool);
+    }
+
+    pub(crate) fn detach_image(&self, image: Image) -> DeferredDestroy {
+        let inner = self.images.write().unwrap().remove(image.id).expect("Tried to destroy Image twice");
+        DeferredDestroy::Image(inner)
+    }
+
+    pub(crate) fn detach_image_default_view(&self, image: Image) -> Option<DeferredDestroy> {
+        let view = self.image_views.write().unwrap().remove(image.default_view.id);
+        view.map(|inner| {
+            let sampled = (image.default_view.sampled_index != u32::MAX).then_some(image.default_view.sampled_index);
+            let storage = (image.default_view.storage_index != u32::MAX).then_some(image.default_view.storage_index);
+            DeferredDestroy::ImageView(inner, sampled, storage)
+        })
     }
 
     pub(crate) fn destroy_image(&self, image: Image) {
         let inner = self.images.write().unwrap().remove(image.id).expect("Tried to destroy Image twice");
-
-        if let Some(view) = self.image_views.write().unwrap().remove(image.default_view.id) {
-            self.device.destroy_image_view(view);
-        }
-
+        self.destroy_image_view(image.default_view);
         self.device.destroy_image(inner);
+    }
+
+    pub(crate) fn detach_image_view(&self, image_view: ImageView) -> Option<DeferredDestroy> {
+        let inner = self.image_views.write().unwrap().remove(image_view.id)?;
+        let sampled = (image_view.sampled_index != u32::MAX).then_some(image_view.sampled_index);
+        let storage = (image_view.storage_index != u32::MAX).then_some(image_view.storage_index);
+        Some(DeferredDestroy::ImageView(inner, sampled, storage))
     }
 
     pub(crate) fn destroy_image_view(&self, image_view: ImageView) {
         if let Some(inner) = self.image_views.write().unwrap().remove(image_view.id) {
+            let sampled = (image_view.sampled_index != u32::MAX).then_some(image_view.sampled_index);
+            let storage = (image_view.storage_index != u32::MAX).then_some(image_view.storage_index);
+            self.bindless_descriptor_set.release_image_view_descriptors(&self.device, sampled, storage);
             self.device.destroy_image_view(inner);
         }
     }
@@ -391,6 +538,14 @@ impl Context {
         self.device.create_compute_pipeline(&self.bindless_descriptor_set, module)
     }
 
+    pub(crate) fn pipeline_cache_data(&self) -> Option<Vec<u8>> {
+        self.device.pipeline_cache_data()
+    }
+
+    pub(crate) fn merge_pipeline_cache_data(&self, data: &[u8]) -> Result<(), crate::SgpuError> {
+        self.device.merge_pipeline_cache_data(data).map_err(crate::SgpuError::from)
+    }
+
     pub(crate) fn create_query_pool(&self, query_count: u32) -> QueryPool {
         QueryPool {
             raw: self.device.create_query_pool(query_count),
@@ -400,22 +555,34 @@ impl Context {
 
     pub(crate) fn poll(&self, counter: Counter) -> bool {
         let (queue_type, value) = counter.decode();
-
-        self.queues.get_queue(queue_type).poll(&self.device, value)
+        let done = self.queues.get_queue(queue_type).poll(&self.device, value);
+        self.flush_deferred();
+        done
     }
 
     pub(crate) fn wait_idle(&self) {
         self.device.wait_idle();
+        self.flush_deferred();
     }
 
     pub(crate) fn wait(&self, counter: Counter) {
         let (queue_type, value) = counter.decode();
         self.device.wait_queue(self.queues.get_queue(queue_type), value);
+        self.flush_deferred();
     }
 
     pub(crate) fn record(&'static self, queue_type: QueueType) -> CommandBuffer {
         let thread_id = std::thread::current().id();
-        return self.thread_cmd_pool_pool.write().unwrap().entry(thread_id).or_insert(self.device.create_thread_command_pools(self)).record(queue_type, self);
+        {
+            let mut pools = self.thread_cmd_pool_pool.write().unwrap();
+            if let Some(thread_pools) = pools.get_mut(&thread_id) {
+                return thread_pools.record(queue_type, self);
+            }
+        }
+        let new_pools = self.device.create_thread_command_pools(self);
+        let mut pools = self.thread_cmd_pool_pool.write().unwrap();
+        let thread_pools = pools.entry(thread_id).or_insert(new_pools);
+        thread_pools.record(queue_type, self)
     }
 
     pub(crate) fn submit(&self, command_buffers: &[CommandBuffer]) -> Counter {
@@ -425,21 +592,63 @@ impl Context {
 
         let counter = self.queues.get_queue(queue_type).submit(&self.device, command_buffers);
 
-        // Mark all the pools to be free
-        let thread_id = std::thread::current().id();
-        let mut pools = self.thread_cmd_pool_pool.write().unwrap();
-        if let Some(thread_pools) = pools.get_mut(&thread_id) {
-            for cmd in command_buffers {
-                thread_pools.mark_submitted(queue_type, cmd.pool_idx, counter);
+        // Collect deferred destructions
+        let deferred = command_buffers.iter().flat_map(|cmd| cmd.take_deferred_destroys());
+        let (submit_queue, value) = counter.decode();
+        let queue_index = self.queues.queue_type_to_queue[submit_queue as usize];
+        let pending = smallvec::smallvec![(queue_index, value)];
+        {
+            let mut queue = self.deferred.lock().unwrap();
+            for action in deferred {
+                queue.entries.push(DeferredEntry {
+                    pending: pending.clone(),
+                    action,
+                });
+                self.deferred_scheduled.store(true, Ordering::Release);
             }
         }
 
+        // Mark all submitted command buffers as in flight
+        {
+            let mut pools = self.thread_cmd_pool_pool.write().unwrap();
+            for cmd in command_buffers {
+                debug_assert_eq!(cmd.queue, queue_type, "All command buffers must be from the same queue");
+                cmd.mark_submitted();
+                if let Some(thread_pools) = pools.get_mut(&cmd.thread_id) {
+                    thread_pools.mark_submitted(cmd.queue, cmd.cmd_alloc_info, counter);
+                }
+            }
+        }
+
+        self.flush_deferred();
         counter
+    }
+
+    /// Called by `CommandBuffer::drop` when a recorded buffer was never
+    /// submitted. Returns its slot to the pool and resets the Vulkan buffer.
+    pub(crate) fn release_unsubmitted(&self, thread_id: ThreadId, queue_type: QueueType, cmd_alloc_info: CommandBufferAllocation) {
+        let mut pools = self.thread_cmd_pool_pool.write().unwrap();
+        if let Some(thread_pools) = pools.get_mut(&thread_id) {
+            thread_pools.release_unsubmitted(queue_type, cmd_alloc_info);
+        }
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
+        unsafe {
+            self.device.handle.device_wait_idle().ok();
+        }
+        // Destroy pools while the device is still alive.
+        self.thread_cmd_pool_pool.write().unwrap().clear();
+
+        // Everything is idle, so queued deferred destroys can be destroyed now.
+        self.flush_deferred();
+        let ready: Vec<DeferredDestroy> = self.deferred.lock().unwrap().entries.drain(..).map(|entry| entry.action).collect();
+        for action in ready {
+            self.destroy_deferred(action);
+        }
+
         self.image_views.write().unwrap().drain().for_each(|(_, view)| self.device.destroy_image_view(view));
         self.buffers.write().unwrap().drain().for_each(|(_, buffer)| self.device.destroy_buffer(buffer));
         self.images.write().unwrap().drain().for_each(|(_, img)| self.device.destroy_image(img));

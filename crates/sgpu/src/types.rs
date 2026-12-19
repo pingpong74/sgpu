@@ -1,6 +1,6 @@
 use ash::vk;
 use gpu_allocator::MemoryLocation;
-use slotmap::{DefaultKey, Key};
+use slotmap::DefaultKey;
 
 use crate::commands::QueueType;
 
@@ -205,6 +205,11 @@ impl ImageUsage {
     pub const fn to_vk(self) -> vk::ImageUsageFlags {
         vk::ImageUsageFlags::from_raw(self.bits())
     }
+
+    #[inline]
+    pub(crate) fn from_vk(flags: vk::ImageUsageFlags) -> Self {
+        Self::from_bits_truncate(flags.as_raw())
+    }
 }
 
 bitflags::bitflags! {
@@ -233,78 +238,174 @@ impl ImageCreateFlags {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Format {
+    R8Unorm,
+    R8Uint,
+    R8Sint,
+    Rg8Unorm,
+    Rg8Uint,
+    Rg8Sint,
+    R16Unorm,
+    R16Uint,
+    R16Sint,
+    R16Float,
+    Rg16Float,
+    Rgba16Unorm,
+    Rgba16Uint,
+    Rgba16Sint,
     Rgba8Unorm,
     Rgba8Srgb,
+    Rgba8Snorm,
+    Rgba8Uint,
+    Rgba8Sint,
     Bgra8Unorm,
     Bgra8Srgb,
     Rgb565Unorm,
+    Rgb10A2Unorm,
+    Rg11B10Ufloat,
     R32Uint,
-    Rgba8Uint,
-    Rgba32Sint,
-    Rgba16Float,
+    R32Sint,
+    Rg32Uint,
+    Rg32Sint,
     Rg32Float,
     Rgb32Float,
+    Rgba16Float,
+    Rgba32Uint,
+    Rgba32Sint,
     Rgba32Float,
     R32Float,
-    D32Float,
-    D24UnormS8Uint,
     D16Unorm,
+    D24UnormS8Uint,
+    D32Float,
+    D32FloatS8Uint,
     BC1RgbaUnorm,
+    BC1RgbaSrgb,
+    BC3Unorm,
+    BC3Srgb,
+    BC4Unorm,
+    BC5Unorm,
+    BC6Huf16,
     BC7Unorm,
+    BC7Srgb,
 }
 
 impl Format {
-    pub(crate) const fn to_vk(self) -> vk::Format {
+    #[inline]
+    pub const fn to_vk(self) -> vk::Format {
         match self {
+            Self::R8Unorm => vk::Format::R8_UNORM,
+            Self::R8Uint => vk::Format::R8_UINT,
+            Self::R8Sint => vk::Format::R8_SINT,
+            Self::Rg8Unorm => vk::Format::R8G8_UNORM,
+            Self::Rg8Uint => vk::Format::R8G8_UINT,
+            Self::Rg8Sint => vk::Format::R8G8_SINT,
+            Self::R16Unorm => vk::Format::R16_UNORM,
+            Self::R16Uint => vk::Format::R16_UINT,
+            Self::R16Sint => vk::Format::R16_SINT,
+            Self::R16Float => vk::Format::R16_SFLOAT,
+            Self::Rg16Float => vk::Format::R16G16_SFLOAT,
+            Self::Rgba16Unorm => vk::Format::R16G16B16A16_UNORM,
+            Self::Rgba16Uint => vk::Format::R16G16B16A16_UINT,
+            Self::Rgba16Sint => vk::Format::R16G16B16A16_SINT,
             Self::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
             Self::Rgba8Srgb => vk::Format::R8G8B8A8_SRGB,
+            Self::Rgba8Snorm => vk::Format::R8G8B8A8_SNORM,
+            Self::Rgba8Uint => vk::Format::R8G8B8A8_UINT,
+            Self::Rgba8Sint => vk::Format::R8G8B8A8_SINT,
             Self::Bgra8Unorm => vk::Format::B8G8R8A8_UNORM,
             Self::Bgra8Srgb => vk::Format::B8G8R8A8_SRGB,
             Self::Rgb565Unorm => vk::Format::R5G6B5_UNORM_PACK16,
+            Self::Rgb10A2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
+            Self::Rg11B10Ufloat => vk::Format::B10G11R11_UFLOAT_PACK32,
             Self::R32Uint => vk::Format::R32_UINT,
-            Self::Rgba8Uint => vk::Format::R8G8B8A8_UINT,
-            Self::Rgba32Sint => vk::Format::R32G32B32A32_SINT,
-            Self::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+            Self::R32Sint => vk::Format::R32_SINT,
+            Self::Rg32Uint => vk::Format::R32G32_UINT,
+            Self::Rg32Sint => vk::Format::R32G32_SINT,
             Self::Rg32Float => vk::Format::R32G32_SFLOAT,
             Self::Rgb32Float => vk::Format::R32G32B32_SFLOAT,
+            Self::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+            Self::Rgba32Uint => vk::Format::R32G32B32A32_UINT,
+            Self::Rgba32Sint => vk::Format::R32G32B32A32_SINT,
             Self::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
             Self::R32Float => vk::Format::R32_SFLOAT,
-            Self::D32Float => vk::Format::D32_SFLOAT,
-            Self::D24UnormS8Uint => vk::Format::D24_UNORM_S8_UINT,
             Self::D16Unorm => vk::Format::D16_UNORM,
+            Self::D24UnormS8Uint => vk::Format::D24_UNORM_S8_UINT,
+            Self::D32Float => vk::Format::D32_SFLOAT,
+            Self::D32FloatS8Uint => vk::Format::D32_SFLOAT_S8_UINT,
             Self::BC1RgbaUnorm => vk::Format::BC1_RGBA_UNORM_BLOCK,
+            Self::BC1RgbaSrgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
+            Self::BC3Unorm => vk::Format::BC3_UNORM_BLOCK,
+            Self::BC3Srgb => vk::Format::BC3_SRGB_BLOCK,
+            Self::BC4Unorm => vk::Format::BC4_UNORM_BLOCK,
+            Self::BC5Unorm => vk::Format::BC5_UNORM_BLOCK,
+            Self::BC6Huf16 => vk::Format::BC6H_UFLOAT_BLOCK,
             Self::BC7Unorm => vk::Format::BC7_UNORM_BLOCK,
+            Self::BC7Srgb => vk::Format::BC7_SRGB_BLOCK,
         }
     }
 
-    pub(crate) const fn from_vk(format: vk::Format) -> Option<Self> {
-        match format {
-            vk::Format::R8G8B8A8_UNORM => Some(Self::Rgba8Unorm),
-            vk::Format::R8G8B8A8_SRGB => Some(Self::Rgba8Srgb),
-            vk::Format::B8G8R8A8_UNORM => Some(Self::Bgra8Unorm),
-            vk::Format::B8G8R8A8_SRGB => Some(Self::Bgra8Srgb),
-            vk::Format::R5G6B5_UNORM_PACK16 => Some(Self::Rgb565Unorm),
-            vk::Format::R32_UINT => Some(Self::R32Uint),
-            vk::Format::R8G8B8A8_UINT => Some(Self::Rgba8Uint),
-            vk::Format::R32G32B32A32_SINT => Some(Self::Rgba32Sint),
-            vk::Format::R16G16B16A16_SFLOAT => Some(Self::Rgba16Float),
-            vk::Format::R32G32_SFLOAT => Some(Self::Rg32Float),
-            vk::Format::R32G32B32_SFLOAT => Some(Self::Rgb32Float),
-            vk::Format::R32G32B32A32_SFLOAT => Some(Self::Rgba32Float),
-            vk::Format::R32_SFLOAT => Some(Self::R32Float),
-            vk::Format::D32_SFLOAT => Some(Self::D32Float),
-            vk::Format::D24_UNORM_S8_UINT => Some(Self::D24UnormS8Uint),
-            vk::Format::D16_UNORM => Some(Self::D16Unorm),
-            vk::Format::BC1_RGBA_UNORM_BLOCK => Some(Self::BC1RgbaUnorm),
-            vk::Format::BC7_UNORM_BLOCK => Some(Self::BC7Unorm),
-            _ => None,
-        }
+    #[inline]
+    pub const fn from_vk(format: vk::Format) -> Option<Self> {
+        Some(match format {
+            vk::Format::R8_UNORM => Self::R8Unorm,
+            vk::Format::R8_UINT => Self::R8Uint,
+            vk::Format::R8_SINT => Self::R8Sint,
+            vk::Format::R8G8_UNORM => Self::Rg8Unorm,
+            vk::Format::R8G8_UINT => Self::Rg8Uint,
+            vk::Format::R8G8_SINT => Self::Rg8Sint,
+            vk::Format::R16_UNORM => Self::R16Unorm,
+            vk::Format::R16_UINT => Self::R16Uint,
+            vk::Format::R16_SINT => Self::R16Sint,
+            vk::Format::R16_SFLOAT => Self::R16Float,
+            vk::Format::R16G16_SFLOAT => Self::Rg16Float,
+            vk::Format::R16G16B16A16_UNORM => Self::Rgba16Unorm,
+            vk::Format::R16G16B16A16_UINT => Self::Rgba16Uint,
+            vk::Format::R16G16B16A16_SINT => Self::Rgba16Sint,
+            vk::Format::R8G8B8A8_UNORM => Self::Rgba8Unorm,
+            vk::Format::R8G8B8A8_SRGB => Self::Rgba8Srgb,
+            vk::Format::R8G8B8A8_SNORM => Self::Rgba8Snorm,
+            vk::Format::R8G8B8A8_UINT => Self::Rgba8Uint,
+            vk::Format::R8G8B8A8_SINT => Self::Rgba8Sint,
+            vk::Format::B8G8R8A8_UNORM => Self::Bgra8Unorm,
+            vk::Format::B8G8R8A8_SRGB => Self::Bgra8Srgb,
+            vk::Format::R5G6B5_UNORM_PACK16 => Self::Rgb565Unorm,
+            vk::Format::A2B10G10R10_UNORM_PACK32 => Self::Rgb10A2Unorm,
+            vk::Format::B10G11R11_UFLOAT_PACK32 => Self::Rg11B10Ufloat,
+            vk::Format::R32_UINT => Self::R32Uint,
+            vk::Format::R32_SINT => Self::R32Sint,
+            vk::Format::R32G32_UINT => Self::Rg32Uint,
+            vk::Format::R32G32_SINT => Self::Rg32Sint,
+            vk::Format::R32G32_SFLOAT => Self::Rg32Float,
+            vk::Format::R32G32B32_SFLOAT => Self::Rgb32Float,
+            vk::Format::R16G16B16A16_SFLOAT => Self::Rgba16Float,
+            vk::Format::R32G32B32A32_UINT => Self::Rgba32Uint,
+            vk::Format::R32G32B32A32_SINT => Self::Rgba32Sint,
+            vk::Format::R32G32B32A32_SFLOAT => Self::Rgba32Float,
+            vk::Format::R32_SFLOAT => Self::R32Float,
+            vk::Format::D16_UNORM => Self::D16Unorm,
+            vk::Format::D24_UNORM_S8_UINT => Self::D24UnormS8Uint,
+            vk::Format::D32_SFLOAT => Self::D32Float,
+            vk::Format::D32_SFLOAT_S8_UINT => Self::D32FloatS8Uint,
+            vk::Format::BC1_RGBA_UNORM_BLOCK => Self::BC1RgbaUnorm,
+            vk::Format::BC1_RGBA_SRGB_BLOCK => Self::BC1RgbaSrgb,
+            vk::Format::BC3_UNORM_BLOCK => Self::BC3Unorm,
+            vk::Format::BC3_SRGB_BLOCK => Self::BC3Srgb,
+            vk::Format::BC4_UNORM_BLOCK => Self::BC4Unorm,
+            vk::Format::BC5_UNORM_BLOCK => Self::BC5Unorm,
+            vk::Format::BC6H_UFLOAT_BLOCK => Self::BC6Huf16,
+            vk::Format::BC7_UNORM_BLOCK => Self::BC7Unorm,
+            vk::Format::BC7_SRGB_BLOCK => Self::BC7Srgb,
+            _ => return None,
+        })
     }
 
     pub const fn is_srgb(self) -> bool {
-        matches!(self, Self::Rgba8Srgb | Self::Bgra8Srgb)
+        matches!(self, Self::Rgba8Srgb | Self::Bgra8Srgb | Self::BC1RgbaSrgb | Self::BC3Srgb | Self::BC7Srgb)
+    }
+
+    pub const fn is_depth_stencil(self) -> bool {
+        matches!(self, Self::D16Unorm | Self::D24UnormS8Uint | Self::D32Float | Self::D32FloatS8Uint)
     }
 }
 
@@ -558,30 +659,54 @@ impl Default for SamplerDescription {
 }
 
 /// A vulkan Buffer
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Buffer {
     pub(crate) raw: vk::Buffer,
     pub(crate) id: DefaultKey,
     pub(crate) device_address: u64,
     pub(crate) size: u64,
+    pub(crate) descriptor_index: u32,
+}
+
+impl Default for Buffer {
+    fn default() -> Self {
+        Self {
+            raw: vk::Buffer::null(),
+            id: DefaultKey::default(),
+            device_address: 0,
+            size: 0,
+            descriptor_index: u32::MAX,
+        }
+    }
 }
 
 impl Buffer {
     pub fn descriptor_index<U: Usage>(&self) -> BufferId<U> {
-        BufferId::new(self.id.data().as_ffi() as u32)
+        BufferId::new(self.descriptor_index)
     }
 }
 
 /// A vulkan Sampler, bound into the bindless sampler array on creation
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sampler {
     pub(crate) raw: vk::Sampler,
     pub(crate) id: DefaultKey,
+    pub(crate) descriptor_index: u32,
+}
+
+impl Default for Sampler {
+    fn default() -> Self {
+        Self {
+            raw: vk::Sampler::null(),
+            id: DefaultKey::default(),
+            descriptor_index: u32::MAX,
+        }
+    }
 }
 
 impl Sampler {
     pub fn descriptor_index(&self) -> SamplerId {
-        SamplerId::new(self.id.data().as_ffi() as u32)
+        SamplerId::new(self.descriptor_index)
     }
 }
 
@@ -599,24 +724,42 @@ impl Image {
         ctx.create_image_view(image_view_desc, *self)
     }
 
+    pub fn create_view_with_usage(&self, image_view_desc: &ImageViewDescription, usage: ImageUsage) -> ImageView {
+        let ctx = crate::CONTEXT.get().unwrap();
+        ctx.create_image_view_with_usage(image_view_desc, *self, usage)
+    }
+
     pub fn default_view(&self) -> ImageView {
         self.default_view
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ImageView {
     pub(crate) raw: vk::ImageView,
     pub(crate) id: DefaultKey,
+    pub(crate) sampled_index: u32,
+    pub(crate) storage_index: u32,
+}
+
+impl Default for ImageView {
+    fn default() -> Self {
+        Self {
+            raw: vk::ImageView::null(),
+            id: DefaultKey::default(),
+            sampled_index: u32::MAX,
+            storage_index: u32::MAX,
+        }
+    }
 }
 
 impl ImageView {
     pub fn sampled_id(&self) -> SampledImageId {
-        SampledImageId::new(self.id.data().as_ffi() as u32)
+        SampledImageId::new(self.sampled_index)
     }
 
     pub fn storage_id<U: Usage>(&self) -> StorageImageId<U> {
-        StorageImageId::new(self.id.data().as_ffi() as u32)
+        StorageImageId::new(self.storage_index)
     }
 }
 
@@ -868,11 +1011,23 @@ impl Blas {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tlas {
     pub(crate) raw: vk::AccelerationStructureKHR,
     pub(crate) device_address: u64,
     pub(crate) id: DefaultKey,
+    pub(crate) descriptor_index: u32,
+}
+
+impl Default for Tlas {
+    fn default() -> Self {
+        Self {
+            raw: vk::AccelerationStructureKHR::null(),
+            device_address: 0,
+            id: DefaultKey::default(),
+            descriptor_index: u32::MAX,
+        }
+    }
 }
 
 impl Tlas {
@@ -881,7 +1036,7 @@ impl Tlas {
     }
 
     pub fn descriptor_index(&self) -> TlasId {
-        TlasId::new(self.id.data().as_ffi() as u32)
+        TlasId::new(self.descriptor_index)
     }
 }
 

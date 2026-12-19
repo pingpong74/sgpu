@@ -26,7 +26,7 @@ struct App {
 
 impl Application for App {
     fn new(window: &winit::window::Window) -> Self {
-        sgpu_init(&SgpuInititizationInfo::default_from_window(window));
+        let _ = sgpu_init(&SgpuInititizationInfo::default_from_window(window));
 
         let size = window.inner_size();
         let swapchain = create_swapchain(
@@ -36,6 +36,7 @@ impl Application for App {
                 frames_in_flight: 3,
                 width: size.width,
                 height: size.height,
+                ..Default::default()
             },
         );
 
@@ -84,6 +85,10 @@ impl Application for App {
 
     fn render(&mut self, window: &winit::window::Window, _dt: Duration, time: Duration) {
         let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+
         let aspect = size.width as f32 / size.height.max(1) as f32;
 
         let rotation = Mat4::from_rotation_y(time.as_secs_f32() * 0.7) * Mat4::from_rotation_x(time.as_secs_f32() * 0.4);
@@ -91,7 +96,14 @@ impl Application for App {
         let projection = rh::proj::vulkan::perspective(45.0_f32.to_radians(), aspect, 0.1, 100.0);
         let mvp = projection * view * rotation;
 
-        let swapchain_img = self.swapchain.acquire_image();
+        let swapchain_img = match self.swapchain.acquire_image() {
+            Ok(image) => image,
+            Err(SwapchainError::OutOfDate | SwapchainError::Suboptimal) => {
+                self.resize(size.width, size.height);
+                return;
+            }
+            Err(error) => panic!("Failed to acquire swapchain image: {error}"),
+        };
 
         let mut recorder = record(QueueType::Graphics);
 
@@ -168,22 +180,37 @@ impl Application for App {
         });
 
         recorder.write_timestamp(&self.timestamp_pool, 1, PipelineStage::BOTTOM_OF_PIPE);
+        recorder.signal_present_on_submit(&swapchain_img);
 
         let render_finish = submit(&[recorder]);
 
-        self.swapchain.present(&swapchain_img, render_finish);
+        match self.swapchain.present(&swapchain_img) {
+            Ok(()) if !swapchain_img.is_suboptimal() => {}
+            Ok(()) | Err(SwapchainError::OutOfDate | SwapchainError::Suboptimal) => {
+                self.resize(size.width, size.height);
+                return;
+            }
+            Err(error) => panic!("Failed to present swapchain image: {error}"),
+        }
 
         self.frame += 1;
         if self.frame.is_multiple_of(60) {
             wait(render_finish);
-            let timestamps = self.timestamp_pool.get_timestamps_ns(0, 2);
+            let timestamps = self.timestamp_pool.get_timestamps_ns(0, 2).expect("Failed to read timestamp queries");
             print!("\rGPU frame: {:.3} ms", (timestamps[1] - timestamps[0]) / 1_000_000.0);
             std::io::Write::flush(&mut std::io::stdout()).unwrap();
         }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+
         self.swapchain.resize(width, height);
+        // destroy_image is immediate; the previous frames may still be drawing
+        // into this depth image.
+        wait_idle();
         destroy_image(self.depth_image);
         self.depth_image = create_depth_image(width, height);
     }

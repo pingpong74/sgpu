@@ -81,11 +81,72 @@ impl InnerBuffer {
 }
 
 const MAX_VIEWS_PER_SPEC: usize = 8;
-const RETIRE_DRAIN_AT: usize = 16;
 
 struct ViewEntry {
     image: Image,
     view: ImageView,
+}
+
+enum GraphResource {
+    Image(Image),
+    ImageView(ImageView),
+    Buffer(Buffer),
+}
+
+impl GraphResource {
+    fn destroy(&self) {
+        match self {
+            Self::Image(image) => destroy_image(*image),
+            Self::ImageView(view) => destroy_image_view(*view),
+            Self::Buffer(buffer) => destroy_buffer(*buffer),
+        }
+    }
+}
+
+struct PendingDestroy {
+    pending: SmallVec<[Counter; 3]>,
+    resource: GraphResource,
+}
+
+#[derive(Default)]
+struct RetireList {
+    entries: Vec<PendingDestroy>,
+}
+
+impl RetireList {
+    fn push(&mut self, pending: &[Option<Counter>; 3], resource: GraphResource) {
+        self.entries.push(PendingDestroy {
+            pending: pending.iter().flatten().copied().collect(),
+            resource,
+        });
+    }
+
+    fn push_view(&mut self, pending: &[Option<Counter>; 3], view: ImageView) {
+        self.push(pending, GraphResource::ImageView(view));
+    }
+
+    fn push_image(&mut self, pending: &[Option<Counter>; 3], image: Image) {
+        self.push(pending, GraphResource::Image(image));
+    }
+
+    fn push_buffer(&mut self, pending: &[Option<Counter>; 3], buffer: Buffer) {
+        self.push(pending, GraphResource::Buffer(buffer));
+    }
+
+    /// Destroys retired resources whose gating submissions have completed.
+    fn flush(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.entries.retain(|entry| {
+            if entry.pending.iter().all(|&counter| poll(counter)) {
+                entry.resource.destroy();
+                false
+            } else {
+                true
+            }
+        });
+    }
 }
 
 struct ImageViewSpecification {
@@ -97,7 +158,6 @@ struct ImageViewSpecification {
 #[derive(Default)]
 struct ImageViewPool {
     specs: Vec<ImageViewSpecification>,
-    retired: Vec<ImageView>,
 }
 
 impl ImageViewPool {
@@ -119,16 +179,19 @@ impl ImageViewPool {
         self.specs[view as usize].image_view_desc.subresources
     }
 
-    // moves items into retired queue
-    fn destroy_slot(&mut self, image_id: u32) {
+    /// Removes every cached view of `image_id` and queues it for destruction
+    /// once the gating submissions complete.
+    fn destroy_slot_now(&mut self, image_id: u32, retired: &mut RetireList, pending: &[Option<Counter>; 3]) {
         for spec in &mut self.specs {
             if spec.image_id == image_id {
-                self.retired.extend(spec.entries.drain(..).map(|entry| entry.view));
+                for entry in spec.entries.drain(..) {
+                    retired.push_view(pending, entry.view);
+                }
             }
         }
     }
 
-    fn refresh(&mut self, images: &[InnerImage]) {
+    fn refresh(&mut self, images: &[InnerImage], retired: &mut RetireList, pending: &[Option<Counter>; 3]) {
         for spec in &mut self.specs {
             match &images[spec.image_id as usize] {
                 InnerImage::External(image) => {
@@ -144,7 +207,7 @@ impl ImageViewPool {
                         view: image.create_view(&spec.image_view_desc),
                     });
                     if let Some(view) = evicted {
-                        self.retired.push(view);
+                        retired.push_view(pending, view);
                     }
                 }
                 InnerImage::Persistent { images, .. } | InnerImage::Transient { images, .. } => {
@@ -161,42 +224,21 @@ impl ImageViewPool {
                             view: image.create_view(&spec.image_view_desc),
                         });
                         if let Some(view) = evicted {
-                            self.retired.push(view);
+                            retired.push_view(pending, view);
                         }
                     }
                 }
             }
         }
-        if self.retired.len() >= RETIRE_DRAIN_AT {
-            self.drain();
-        }
     }
 
-    // destroys all the views
+    /// Immediately destroys every cached view. Only valid when all graph
+    /// submissions have completed (pool drop after waiting).
     fn destroy_all(&mut self) {
-        if self.specs.is_empty() && self.retired.is_empty() {
-            return;
-        }
-        sgpu::wait_idle();
-
         for spec in &mut self.specs {
             for entry in spec.entries.drain(..) {
                 destroy_image_view(entry.view);
             }
-        }
-        for view in self.retired.drain(..) {
-            destroy_image_view(view);
-        }
-    }
-
-    // clears the retired image views
-    fn drain(&mut self) {
-        if self.retired.is_empty() {
-            return;
-        }
-        sgpu::wait_idle();
-        for view in self.retired.drain(..) {
-            destroy_image_view(view);
         }
     }
 }
@@ -207,11 +249,13 @@ pub(crate) struct ResourcePool {
     graph_id: u32,
     pub(crate) images: Vec<InnerImage>,
     pub(crate) buffers: Vec<InnerBuffer>,
-    /// Registered acceleration structures. The user owns them: the pool only
-    /// hands them back out, and never destroys them.
+    // acceleration structures are always external
     pub(crate) tlasses: Vec<Tlas>,
     pub(crate) blases: Vec<Blas>,
     views: ImageViewPool,
+    // resources which are resized kept alive until they are free
+    retired: RetireList,
+    views_dirty: bool,
 }
 
 impl ResourcePool {
@@ -223,7 +267,14 @@ impl ResourcePool {
             tlasses: Vec::new(),
             blases: Vec::new(),
             views: ImageViewPool::default(),
+            retired: RetireList::default(),
+            views_dirty: true,
         }
+    }
+
+    /// Destroys retired resources whose gating submissions have completed.
+    pub(crate) fn flush_retired(&mut self) {
+        self.retired.flush();
     }
 
     pub(crate) fn push_image(&mut self, image: InnerImage) -> PassImageId {
@@ -296,7 +347,11 @@ impl ResourcePool {
     /// Rebind an external image
     pub(crate) fn set_image(&mut self, id: PassImageId, image: Image) {
         match self.images[id.0 as usize] {
-            InnerImage::External(_) => self.images[id.0 as usize] = InnerImage::External(image),
+            InnerImage::External(current) if current != image => {
+                self.images[id.0 as usize] = InnerImage::External(image);
+                self.views_dirty = true;
+            }
+            InnerImage::External(_) => {}
             _ => panic!("image {id:?} is not a plain external image and cannot be rebound"),
         }
     }
@@ -309,7 +364,68 @@ impl ResourcePool {
         }
     }
 
+    /// Rebind a Tlas
+    pub(crate) fn set_tlas(&mut self, id: PassTlasId, tlas: Tlas) {
+        let index = id.check_graph(self.graph_id) as usize;
+        self.tlasses[index] = tlas;
+    }
+
+    /// Rebind a Blas
+    pub(crate) fn set_blas(&mut self, id: PassBlasId, blas: Blas) {
+        let index = id.check_graph(self.graph_id) as usize;
+        self.blases[index] = blas;
+    }
+
+    /// Recreate a persistent image with a new description
+    pub(crate) fn recreate_persistent_image(&mut self, id: PassImageId, desc: &ImageDescription, slots: usize, pending: &[Option<Counter>; 3]) {
+        let index = id.check_graph(self.graph_id) as usize;
+        let InnerImage::Persistent {
+            image_desc,
+            images,
+            ..
+        } = &mut self.images[index]
+        else {
+            panic!("image {id:?} is not a graph-owned persistent image and cannot be recreated");
+        };
+        if *image_desc == *desc && (images.is_empty() || images.len() == slots) {
+            return;
+        }
+        *image_desc = *desc;
+        let old = std::mem::take(images);
+        if !old.is_empty() {
+            self.views.destroy_slot_now(index as u32, &mut self.retired, pending);
+            for image in old {
+                self.retired.push_image(pending, image);
+            }
+            *images = (0..slots).map(|_| create_image(desc)).collect();
+        }
+        self.views_dirty = true;
+    }
+
+    /// Recreate a persistent buffer with a new description.
+    pub(crate) fn recreate_persistent_buffer(&mut self, id: PassBufferId, desc: &BufferDescription, slots: usize, pending: &[Option<Counter>; 3]) {
+        let index = id.check_graph(self.graph_id) as usize;
+        let InnerBuffer::Persistent {
+            buffer_desc,
+            buffers,
+        } = &mut self.buffers[index]
+        else {
+            panic!("buffer {id:?} is not a graph-owned persistent buffer and cannot be recreated");
+        };
+
+        *buffer_desc = *desc;
+        let old = std::mem::take(buffers);
+        let was_materialized = !old.is_empty();
+        for buffer in old {
+            self.retired.push_buffer(pending, buffer);
+        }
+        if was_materialized {
+            *buffers = (0..slots).map(|_| create_buffer(desc)).collect();
+        }
+    }
+
     pub(crate) fn register_view(&mut self, image_id: u32, desc: ImageViewDescription) -> u32 {
+        self.views_dirty = true;
         self.views.register(image_id, desc)
     }
 
@@ -328,10 +444,12 @@ impl ResourcePool {
         spec.entries.iter().find(|e| e.image == image).expect("image view not created (image unbound?)").view
     }
 
-    /// Creates the views that are missing for the current instances of every
-    /// registered image, retiring views of evicted instances.
-    pub(crate) fn refresh_views(&mut self) {
-        self.views.refresh(&self.images);
+    pub(crate) fn refresh_views(&mut self, pending: &[Option<Counter>; 3]) {
+        if !self.views_dirty {
+            return;
+        }
+        self.views_dirty = false;
+        self.views.refresh(&self.images, &mut self.retired, pending);
     }
 
     /// The image behind `index` in frame slot `slot`
@@ -345,7 +463,16 @@ impl ResourcePool {
     }
 
     /// Point every resizable image at a new extent and recreate the persistant images
-    pub(crate) fn resize_images(&mut self, width: u32, height: u32, slots: usize) {
+    pub(crate) fn resize_images(&mut self, width: u32, height: u32, slots: usize, pending: &[Option<Counter>; 3]) {
+        // External images (the swapchain) are about to be replaced. Drop our
+        // cached views first so the swapchain can destroy its images safely.
+        for index in 0..self.images.len() {
+            if matches!(self.images[index], InnerImage::External(_)) {
+                self.views.destroy_slot_now(index as u32, &mut self.retired, pending);
+            }
+        }
+        self.views_dirty = true;
+
         for img in &mut self.images {
             match img {
                 InnerImage::Persistent {
@@ -365,10 +492,10 @@ impl ResourcePool {
             }
         }
 
-        self.materialize_persistent_images(slots, true);
+        self.materialize_persistent_images(slots, true, pending);
     }
 
-    pub(crate) fn materialize_persistent_images(&mut self, slots: usize, recreate_resize: bool) {
+    pub(crate) fn materialize_persistent_images(&mut self, slots: usize, recreate_resize: bool, pending: &[Option<Counter>; 3]) {
         let mut old_images: Vec<(usize, Vec<Image>)> = Vec::new();
         for (index, rack) in self.images.iter_mut().enumerate() {
             if let InnerImage::Persistent {
@@ -386,9 +513,9 @@ impl ResourcePool {
             if images.is_empty() {
                 continue;
             }
-            self.views.destroy_slot(index as u32);
+            self.views.destroy_slot_now(index as u32, &mut self.retired, pending);
             for image in images {
-                destroy_image(image);
+                self.retired.push_image(pending, image);
             }
         }
 
@@ -401,11 +528,12 @@ impl ResourcePool {
                 && images.is_empty()
             {
                 *images = (0..slots).map(|_| create_image(image_desc)).collect();
+                self.views_dirty = true;
             }
         }
     }
 
-    pub(crate) fn materialize_persistent_buffers(&mut self, slots: usize) {
+    pub(crate) fn materialize_persistent_buffers(&mut self, slots: usize, pending: &[Option<Counter>; 3]) {
         let mut old_buffers: Vec<Vec<Buffer>> = Vec::new();
         for buffer in &mut self.buffers {
             if let InnerBuffer::Persistent {
@@ -419,7 +547,7 @@ impl ResourcePool {
 
         for buffers in old_buffers {
             for buffer in buffers {
-                destroy_buffer(buffer);
+                self.retired.push_buffer(pending, buffer);
             }
         }
 
@@ -435,7 +563,7 @@ impl ResourcePool {
         }
     }
 
-    pub(crate) fn materialize_transients(&mut self, slots: usize, heaps: &[Heap]) {
+    pub(crate) fn materialize_transients(&mut self, slots: usize, heaps: &[Heap], pending: &[Option<Counter>; 3]) {
         let old_images: Vec<(usize, Vec<Image>)> = self
             .images
             .iter_mut()
@@ -456,18 +584,19 @@ impl ResourcePool {
             })
             .collect();
 
+        let mut had_images = !old_images.is_empty();
         for (index, images) in old_images {
             if images.is_empty() {
                 continue;
             }
-            self.views.destroy_slot(index as u32);
+            self.views.destroy_slot_now(index as u32, &mut self.retired, pending);
             for image in images {
-                destroy_image(image);
+                self.retired.push_image(pending, image);
             }
         }
         for buffers in old_buffers {
             for buffer in buffers {
-                destroy_buffer(buffer);
+                self.retired.push_buffer(pending, buffer);
             }
         }
 
@@ -477,6 +606,7 @@ impl ResourcePool {
             let mut buffer_inputs: Vec<PooledBufferDescription> = Vec::new();
             let mut buffer_racks: Vec<PassBufferId> = Vec::new();
             let mut watermark = 0u64;
+            had_images |= heap.alias_grps.iter().any(|lane| lane.members.iter().any(|member| matches!(member, HeapMember::Image(_))));
 
             for lane in &heap.alias_grps {
                 let requirements: Vec<ResourceRequirements> = lane.members.iter().map(|member| member_requirements(self, member, lane.aliased)).collect();
@@ -547,12 +677,19 @@ impl ResourcePool {
                 }
             }
         }
+
+        if had_images {
+            self.views_dirty = true;
+        }
     }
 }
 
 impl Drop for ResourcePool {
     fn drop(&mut self) {
-        sgpu::wait_idle();
+        self.retired.flush();
+        for entry in self.retired.entries.drain(..) {
+            entry.resource.destroy();
+        }
         self.views.destroy_all();
         for rack in &self.images {
             match rack {
